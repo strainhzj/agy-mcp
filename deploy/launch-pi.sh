@@ -424,7 +424,11 @@ chmod 555 "$stage/bin/agy-mcp"
         # agy with the wrapper's own arguments. The cp is best effort: a
         # missing /seed leaves an empty .gemini, which the cold-start check
         # would already have refused the service over.
-        printf '  /bin/sh -c '\''cp -a /seed/. /home/worker/.gemini/ 2>/dev/null || true; exec /agy/agy "$@"'\'' agy "$@"\n'
+        # The cd lands agy in the job's worker-view cwd: the control plane no
+        # longer binds the snapshot at /workspace, so the supervisor cannot
+        # exec with that directory and hands the spelling over via
+        # AGY_WORKER_CWD instead (unset falls back to the project root).
+        printf '  /bin/sh -c '\''cd "${AGY_WORKER_CWD:-/workspace}" 2>/dev/null || true; cp -a /seed/. /home/worker/.gemini/ 2>/dev/null || true; exec /agy/agy "$@"'\'' agy "$@"\n'
     else
         printf '  /agy/agy "$@"\n'
     fi

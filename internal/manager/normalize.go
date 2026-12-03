@@ -17,8 +17,11 @@ import (
 // keyFor reads only the conversation id.
 //
 // EvalSymlinks also aligns the key with the physical path agy records: the
-// supervisor sets cmd.Dir to this value, so agy's own getcwd returns the
-// symlink-resolved path and keys last_conversations.json by that.
+// supervisor spawns with this value as cmd.Dir when the control plane can see
+// it, and hands the worker-view spelling to the generated wrapper via
+// AGY_WORKER_CWD when it cannot (the pi profile's /workspace/... does not
+// exist in the control plane's namespace), so agy's own getcwd returns the
+// symlink-resolved path either way and keys last_conversations.json by that.
 func normalizeCwd(cwd string) (string, error) {
 	if cwd == "" {
 		// filepath.Abs("") resolves to the process working directory, which would

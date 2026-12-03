@@ -70,6 +70,32 @@ func TestSupervisorSpawnFailureWrites127(t *testing.T) {
 	}
 }
 
+// TestSupervisorWorkerViewCwdSpawnsWithoutControlPlaneMount pins the pi
+// deployment's exec contract: the worker-view cwd (/workspace/...) does not
+// exist in the control plane's namespace, which binds the snapshot at the
+// neutral /snapshot instead, and the supervisor must still spawn: it falls
+// back to the inherited directory and hands the worker view to the generated
+// wrapper through AGY_WORKER_CWD, which cds into it inside the worker
+// namespace. Before that fallback the exec failed ENOENT and the job died as
+// a silent 127 spawn_failed (MEASURED 2026-12-03 on the live deployment; this
+// test goes red if the os.Stat fallback in run is removed).
+func TestSupervisorWorkerViewCwdSpawnsWithoutControlPlaneMount(t *testing.T) {
+	dir := t.TempDir()
+	agy := testutil.WriteFakeAgy(t, testutil.FakeAgy{})
+	writeMeta(t, dir, jobstore.Meta{
+		ID: "j", AgyPath: agy, Args: []string{"-p", "x"},
+		Cwd:       filepath.Join(dir, "worker-view", "sub"),
+		StartedAt: time.Now(), Timeout: time.Minute,
+	})
+	if err := Run(dir); err != nil {
+		t.Fatalf("Run should not fail when only the worker-view cwd is missing: %v", err)
+	}
+	code, _ := os.ReadFile(jobstore.ExitCodePath(dir))
+	if got := strings.TrimSpace(string(code)); got != "0" {
+		t.Fatalf("exit_code = %q, want 0 (a missing control-plane cwd must not fail the spawn)", got)
+	}
+}
+
 // TestSupervisorRecordsSkippedLinesInErrFile drives a malformed agy stream
 // through the real supervisor and asserts that the "skipped N unreadable
 // line(s)" note persist emits reaches the job's err file, and that the valid

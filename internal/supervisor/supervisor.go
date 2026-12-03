@@ -289,7 +289,21 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 	// exactly what agy is being run with rather than from a second guess at it.
 	args := ensureStreamJSON(m.Args)
 	cmd := exec.Command(m.AgyPath, args...)
+	// The cwd the worker view spells (the pi profile's /workspace/...) does not
+	// exist in the control plane's namespace, which binds the snapshot at the
+	// neutral /snapshot rather than at /workspace (deploy/launch-pi.sh). Executing
+	// with such a Dir fails ENOENT before the wrapper ever runs, surfacing as a
+	// silent 127 spawn_failed (MEASURED 2026-12-03 on the live deployment). When
+	// the cwd is not stat'able here, spawn from the inherited directory and hand
+	// the worker view to the generated wrapper through AGY_WORKER_CWD, which the
+	// wrapper cds into inside the worker namespace; agy's getcwd then still
+	// returns the worker-view path its cache and rules keying expects.
 	cmd.Dir = m.Cwd
+	workerCwdMissing := false
+	if _, err := os.Stat(m.Cwd); err != nil {
+		workerCwdMissing = true
+		cmd.Dir = ""
+	}
 	// SanitizeEnv strips the agy-mcp control-plane variables (the bearer token
 	// above all) before agy, its tools, its hooks and its MCP plugins see the
 	// environment. The manager already sanitized what it handed this process;
@@ -300,6 +314,12 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 	cmd.Env = config.SanitizeEnv(os.Environ()) // agy needs HOME/PATH and its OAuth/API credentials
 	if protectedJob {
 		cmd.Env = config.SanitizeEnvStrict(os.Environ())
+	}
+	if workerCwdMissing {
+		// Appended after the sanitizer on purpose: the worker-view cwd is the one
+		// control-plane spelling the wrapper must receive, and the generated
+		// wrapper is the only consumer.
+		cmd.Env = append(cmd.Env, "AGY_WORKER_CWD="+m.Cwd)
 	}
 	cmd.Stdin = devnull
 	cmd.Stderr = errW

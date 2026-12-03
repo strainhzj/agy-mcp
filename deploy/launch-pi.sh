@@ -503,6 +503,15 @@ if [ -n "$PI_CGROUP" ]; then
     CG_BIND="--bind $PI_CGROUP /cgroup"
 fi
 
+# The snapshot is bound at the neutral path the project manifest names as
+# its snapshot root, NOT at /workspace: the control plane runs in the host
+# view, where no /workspace mount exists, and the mapping from the worker
+# view (/workspace) onto this path is what the server implements from the
+# manifest. Binding it at /workspace here would give the control plane the
+# very mount the mapping is meant to abstract away. The comment lives ABOVE
+# the exec because a comment line inside a backslash-continued command
+# terminates the logical line (MEASURED 2026-12-03: bwrap ran without the
+# snapshot bind and the command tail and printed its usage instead).
 exec "$PI_BWRAP" \
     --clearenv \
     --ro-bind /usr /usr \
@@ -519,12 +528,6 @@ exec "$PI_BWRAP" \
     --tmpfs /tmp \
     --tmpfs /home \
     --tmpfs /run \
-    # The snapshot is bound at the neutral path the project manifest names as
-    # its snapshot root, NOT at /workspace: the control plane runs in the host
-    # view, where no /workspace mount exists, and the mapping from the worker
-    # view (/workspace) onto this path is what the server implements from the
-    # manifest. Binding it at /workspace here would give the control plane the
-    # very mount the mapping is meant to abstract away.
     --ro-bind "$PI_SNAPSHOT_DIR" "$PI_SNAPSHOT_MOUNT" \
     --bind "$PI_STATE_DIR" /state \
     --ro-bind "$stage" /stage \

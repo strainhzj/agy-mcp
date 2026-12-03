@@ -20,8 +20,9 @@ const cancelPollInterval = 200 * time.Millisecond
 // signal), and the "out/err exist" readiness barrier still implies cancel is armed.
 //
 // stop ends the polling goroutine; Run defers it.
-func waitForCancel(jobDir string) (cancel <-chan struct{}, stop func()) {
+func waitForCancel(jobDir string) (cancel <-chan struct{}, external <-chan struct{}, stop func()) {
 	ch := make(chan struct{})
+	externalCh := make(chan struct{}) // POSIX-only concept: systemd never signals a Windows unit
 	done := make(chan struct{})
 	cancelPath := jobstore.CancelPath(jobDir)
 	go func() {
@@ -39,5 +40,5 @@ func waitForCancel(jobDir string) (cancel <-chan struct{}, stop func()) {
 			}
 		}
 	}()
-	return ch, func() { close(done) }
+	return ch, externalCh, func() { close(done) }
 }

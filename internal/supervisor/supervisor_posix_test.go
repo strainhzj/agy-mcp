@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,6 +21,91 @@ import (
 // signal forwarding); the file is gated linux || darwin. The pure tests
 // (resolveExitCode, effectiveTimeout) stay in supervisor_test.go so they run
 // everywhere.
+
+// TestSupervisorCancelFileWritesSIGTERMSentinel: a manager cancel writes the
+// sentinel file, then SIGTERMs the supervisor; the arriving signal plus the
+// present file must yield the ExitSIGTERM sentinel (cancelled), even though
+// the same signal without the file means an external stop.
+func TestSupervisorCancelFileWritesSIGTERMSentinel(t *testing.T) {
+	dir := t.TempDir()
+	agy := testutil.WriteFakeAgy(t, testutil.FakeAgy{Sleep: 2 * time.Second})
+	writeMeta(t, dir, jobstore.Meta{
+		ID: "j", AgyPath: agy, Args: []string{"-p", "x"},
+		StartedAt: time.Now(), Timeout: time.Minute,
+	})
+	errCh := make(chan error, 1)
+	go func() { errCh <- Run(dir) }()
+	waitForCaptureFiles(t, dir)
+	if err := jobstore.WriteCancelDir(dir); err != nil {
+		t.Fatalf("write cancel sentinel: %v", err)
+	}
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatalf("self-SIGTERM: %v", err)
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not complete after the file-gated cancel")
+	}
+	code, _ := os.ReadFile(jobstore.ExitCodePath(dir))
+	if got := strings.TrimSpace(string(code)); got != strconv.Itoa(jobstore.ExitSIGTERM) {
+		t.Fatalf("exit_code = %q, want %d (manager cancel)", got, jobstore.ExitSIGTERM)
+	}
+}
+
+// TestSupervisorExternalTermLeavesSentinelAbsent is the S5 restart-recycle
+// regression: a SIGTERM without the cancel sentinel file is an external
+// termination (a systemd stop/restart), not a manager cancel. The supervisor
+// must exit WITHOUT writing the exit-code sentinel so the manager's restore
+// classifies the job as interrupted, never as a fabricated cancel (MEASURED
+// 2026-12-03 on the live deployment: a restart during a running job reported
+// "cancelled"; the plan's Phase 1 restart rule requires "interrupted"). This
+// test goes red on the old file-blind signal handling.
+func TestSupervisorExternalTermLeavesSentinelAbsent(t *testing.T) {
+	dir := t.TempDir()
+	agy := testutil.WriteFakeAgy(t, testutil.FakeAgy{Sleep: 800 * time.Millisecond})
+	writeMeta(t, dir, jobstore.Meta{
+		ID: "j", AgyPath: agy, Args: []string{"-p", "x"},
+		StartedAt: time.Now(), Timeout: time.Minute,
+	})
+	errCh := make(chan error, 1)
+	go func() { errCh <- Run(dir) }()
+	waitForCaptureFiles(t, dir)
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatalf("self-SIGTERM: %v", err)
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return on the external termination")
+	}
+	if _, err := os.ReadFile(jobstore.ExitCodePath(dir)); !os.IsNotExist(err) {
+		t.Fatalf("exit_code must be absent on an external stop (restore decides interrupted), got err=%v", err)
+	}
+}
+
+// waitForCaptureFiles blocks until the supervisor has created the out/err
+// capture files, the documented readiness barrier: once they exist, the
+// cancel handling is armed and a signal can be delivered safely.
+func waitForCaptureFiles(t *testing.T, dir string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		_, outErr := os.Stat(filepath.Join(dir, "out"))
+		_, errErr := os.Stat(filepath.Join(dir, "err"))
+		if outErr == nil && errErr == nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("out/err capture files never appeared")
+}
 
 // TestSupervisorEscalatesToSIGKILL: when agy ignores SIGTERM, the supervisor
 // must escalate to SIGKILL after the grace window. A tiny injected grace

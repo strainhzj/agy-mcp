@@ -248,7 +248,7 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 	// not lost. Arming it before the job files are created also makes their
 	// existence a sound readiness barrier for tests: once out/err exist, cancel is
 	// already armed.
-	cancel, stopCancel := waitForCancel(jobDir)
+	cancel, external, stopCancel := waitForCancel(jobDir)
 	defer stopCancel()
 
 	// 0600: out/err capture full agy output, which often embeds source code, so
@@ -384,6 +384,7 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 	done := make(chan struct{})
 	timedOut := make(chan struct{})
 	cancelled := make(chan struct{})
+	externalStop := make(chan struct{})
 
 	go func() {
 		t := time.NewTimer(effectiveTimeout(m.Timeout))
@@ -393,6 +394,12 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 			return
 		case <-cancel:
 			close(cancelled) // cancel requested by the manager
+		case <-external:
+			close(externalStop)
+			// A systemd stop of the whole unit: systemd's KillMode handles the
+			// worker tree, so no Terminate here. Returning without the sentinel
+			// lets the manager's restore classify the job as interrupted.
+			return
 		case <-t.C:
 			close(timedOut)
 		}
@@ -468,5 +475,11 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 	// closed before the kill, so they are observable by the time Wait returns.
 	// Guarding on waitErr != nil keeps a job that finished naturally at the instant
 	// the timer fired (a natural success has waitErr == nil) from being mislabeled.
+	// An external stop returns without the sentinel on purpose: no sentinel means
+	// the restore path classifies the job as interrupted, per the Phase 1 restart
+	// rule that a supervisor's death must stay visible to the caller.
+	if closed(externalStop) {
+		return nil
+	}
 	return jobstore.WriteExitCodeDir(jobDir, resolveExitCode(code, waitErr != nil, closed(timedOut), closed(cancelled)))
 }

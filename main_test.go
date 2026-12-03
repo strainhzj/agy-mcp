@@ -217,6 +217,15 @@ func TestRunJobCancelViaSignal(t *testing.T) {
 		_, eerr := os.Stat(jobstore.ErrPath(jobDir))
 		return oerr == nil && eerr == nil
 	}, "supervisor did not create out/err; cannot safely signal it")
+	// The manager writes the cancel sentinel BEFORE the signal (requestCancel):
+	// the sentinel file is the discriminator between a manager cancel and an
+	// external termination (a systemd stop sends the same SIGTERM with no file,
+	// and that path intentionally leaves no exit_code so the restore reports
+	// interrupted). Signal without the file and the supervisor classifies the
+	// stop as external and exits without a sentinel, never as a cancel.
+	if err := jobstore.WriteCancelDir(jobDir); err != nil {
+		t.Fatalf("write cancel sentinel: %v", err)
+	}
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}

@@ -289,7 +289,9 @@ func WriteExitCodeDir(dir string, code int) error {
 	return writeFileAtomicDurable(dir, ExitCodeFile, []byte(strconv.Itoa(code)))
 }
 
-// WriteCancelDir creates a job's cancel sentinel, the manager's Windows-only
+// WriteCancelDir creates a job's cancel sentinel. Windows polls it for the
+// cancel request; on POSIX it is written before the manager's SIGTERM so the
+// supervisor can tell a manager cancel from an external termination.
 // route for asking a supervisor to stop (unix delivers SIGTERM instead, so this
 // has no caller there). Existence is the whole signal, so the file is empty.
 //

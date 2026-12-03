@@ -144,6 +144,20 @@ func Resolve() (Config, error) {
 	c := baseConfig()
 	c.DefaultModel = os.Getenv(EnvDefaultModel)
 	c.HTTPToken = os.Getenv(EnvHTTPToken)
+	// The state root resolves BEFORE the policy: the protected profile's
+	// manifest overlap check compares the manifest against this directory, so
+	// it must already be resolved when that check runs. It used to resolve
+	// after resolvePolicy, which left c.StateDir empty at the check, and
+	// Abs("") is the process cwd, so under systemd (cwd /) every manifest
+	// looked "inside the state directory /" and the instance refused to start
+	// (MEASURED 2026-12-03 on the live deployment; the package tests missed it
+	// because their cwd is the package directory, not /).
+	stateRoot, err := resolveStateDir()
+	if err != nil {
+		return Config{}, err
+	}
+	c.StateDir = stateRoot
+
 	// The deployment policy fails closed: an unusable root, an unknown profile
 	// value, or a conflicting pi-profile setting refuses the start here, before
 	// any job can run under a half-protected server. See policy.go in this
@@ -196,12 +210,6 @@ func Resolve() (Config, error) {
 	if c.QuotaCritical > c.QuotaLow {
 		return Config{}, fmt.Errorf("%s (%v%%) must not exceed %s (%v%%)", EnvUsageCritical, c.QuotaCritical*100, EnvUsageLow, c.QuotaLow*100)
 	}
-
-	stateRoot, err := resolveStateDir()
-	if err != nil {
-		return Config{}, err
-	}
-	c.StateDir = stateRoot
 
 	// The deployment record ties a protected instance to its controlled
 	// launcher (deploy/launch-pi.sh): identity and the snapshot fingerprint

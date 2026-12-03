@@ -354,6 +354,27 @@ func TestResolvePiProfileExplicitManagedOnlyAccepted(t *testing.T) {
 	}
 }
 
+// TestResolvePiProfileManifestCheckIgnoresProcessCwd pins the manifest
+// overlap check against the process working directory. The state root must
+// resolve before resolvePolicy: with the old ordering c.StateDir was empty
+// when the manifest check ran, and Abs("") is the cwd, so under a process
+// whose cwd is / (systemd's default WorkingDirectory) every manifest was
+// "inside the state directory /" and the instance refused to start. The
+// package tests missed that because their cwd is this package directory,
+// never an ancestor of the fixtures' tempdirs. MEASURED 2026-12-03 on the
+// live deployment; this test goes red on the old ordering.
+func TestResolvePiProfileManifestCheckIgnoresProcessCwd(t *testing.T) {
+	t.Chdir("/")
+	env := piEnv(t)
+	c, err := resolveFor(t, env)
+	if err != nil {
+		t.Fatalf("resolve with cwd /: %v", err)
+	}
+	if c.StateDir != env[EnvStateDir] {
+		t.Fatalf("state dir %q, want the env value %q, not the process cwd", c.StateDir, env[EnvStateDir])
+	}
+}
+
 func TestResolvePiProfileConflicts(t *testing.T) {
 	base := func() map[string]string {
 		return piEnv(t)

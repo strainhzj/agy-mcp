@@ -161,20 +161,33 @@ fi
 # over the snapshot at launch time, which is the price of making a redeploy a
 # new deployment instead of a silent continuation of stale answers.
 #
-# Directories contribute their path only (a directory has no content), and the
-# whole list is sorted before hashing so the digest does not depend on
-# filesystem iteration order. Symlinks are skipped rather than followed: a link
-# pointing outside the snapshot is a deployment error the snapshot pipeline is
-# responsible for stripping, and following it here would fold outside content
-# into this deployment's identity.
-PI_SNAPSHOT_FINGERPRINT=$(cd "$PI_SNAPSHOT_DIR" && find . -xdev \( -type f -o -type d \) -print 2>/dev/null | LC_ALL=C sort | while IFS= read -r p; do
-    if [ -f "$p" ]; then
-        printf 'f %s %s ' "$p" "$(wc -c < "$p" | tr -d ' ')"
-        sha256sum "$p" | cut -d' ' -f1
-    else
-        printf 'd %s\n' "$p"
-    fi
-done | sha256sum | cut -d' ' -f1)
+# Files are hashed by ONE xargs-driven sha256sum per batch, not per file:
+# a per-file loop forks five processes per file, and on a snapshot of this
+# size that is hundreds of thousands of forks, which a pids-capped service
+# tree cannot sustain (MEASURED 2026-12-03: the loop died with "Cannot fork"
+# under the unit's task limit, and the truncated digest it still produced
+# poisoned the deployment record so every later start mismatched). The whole
+# sorted "digest  path" lines plus the directory paths are hashed, so the
+# result covers content AND path, independent of iteration order.
+# Symlinks are skipped rather than followed: a link pointing outside the
+# snapshot is a deployment error the snapshot pipeline is responsible for
+# stripping, and following it here would fold outside content into this
+# deployment's identity.
+#
+# The pass must be all-or-nothing: stderr is captured and any report (an
+# unreadable file, a vanished entry, a fork failure) is fatal, because a
+# truncated digest must never become this deployment's identity.
+fp_err="$PI_CONTROL_DIR/.fingerprint.err"
+PI_SNAPSHOT_FINGERPRINT=$(cd "$PI_SNAPSHOT_DIR" && {
+    find . -xdev -type d -print
+    find . -xdev -type f -print0 | LC_ALL=C sort -z -S 64M | xargs -0 -r sha256sum
+} 2>"$fp_err" | LC_ALL=C sort -S 64M | sha256sum | cut -d' ' -f1)
+if [ -s "$fp_err" ]; then
+    cat "$fp_err" >&2
+    rm -f "$fp_err"
+    die "the snapshot fingerprint pass reported errors; fix or strip them before deploying (see above)"
+fi
+rm -f "$fp_err"
 [ -n "$PI_SNAPSHOT_FINGERPRINT" ] || die "cannot fingerprint the snapshot dir $PI_SNAPSHOT_DIR"
 PI_SNAPSHOT_FINGERPRINT="sha256:$PI_SNAPSHOT_FINGERPRINT"
 

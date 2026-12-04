@@ -387,6 +387,22 @@ func TestStartJobDifferentKeySameConversationStillSerializes(t *testing.T) {
 	}
 }
 
+// TestConversationBusyErrorDoesNotLeakNativeID pins managed-only's output
+// contract: serialization refusals must not echo the native id resolved from
+// an opaque handle. Removing the managed-only branch turns this red.
+func TestConversationBusyErrorDoesNotLeakNativeID(t *testing.T) {
+	root, _ := policyRoot(t)
+	m := newManagedManager(t, root, "proj-1", "inst-1", "fp-1")
+	req := StartRequest{ConversationID: "native-secret-id"}
+	msg := m.conversationBusyError(req).Error()
+	if strings.Contains(msg, req.ConversationID) {
+		t.Fatalf("managed-only busy error leaked native id: %q", msg)
+	}
+	if !strings.Contains(msg, "already running") {
+		t.Fatalf("busy error lost its meaning: %q", msg)
+	}
+}
+
 // TestStartJobRefusesContinuationCollidingWithLiveFreshRun isolates conversationLive's
 // progress-scan path (manager.go conversationLive, the ReadProgressDir branch). Run 1 is
 // a FRESH run, so its conversation id lives only in progress.json, never in meta, and it

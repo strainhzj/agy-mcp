@@ -830,7 +830,7 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 			return Job{}, err
 		}
 		if live {
-			return Job{}, fmt.Errorf("another agy job is already running on conversation %s; wait for it to finish or start a fresh run instead", req.ConversationID)
+			return Job{}, m.conversationBusyError(req)
 		}
 	}
 
@@ -846,7 +846,7 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 	case acquireOK:
 		// Slot and conversation lock reserved; proceed below.
 	case acquireKeyBusy:
-		return Job{}, fmt.Errorf("another agy job is already running on conversation %s; wait for it to finish or start a fresh run instead", req.ConversationID)
+		return Job{}, m.conversationBusyError(req)
 	case acquireAtCap:
 		return Job{}, fmt.Errorf("agy-mcp is at its concurrency cap of %d running job(s); retry once one finishes", m.gate.cap())
 	default:
@@ -1295,6 +1295,16 @@ func (m *Manager) runPeriodicGC(ctx context.Context, interval time.Duration) {
 			}
 		}
 	}
+}
+
+// conversationBusyError keeps the serialization refusal useful without
+// leaking a native agy conversation id under managed-only. Upstream allow
+// retains the id in the message; protected callers only ever know handles.
+func (m *Manager) conversationBusyError(req StartRequest) error {
+	if m.cfg.Policy.SessionPolicy == policy.SessionPolicyManagedOnly {
+		return fmt.Errorf("another agy job is already running on this conversation; wait for it to finish or start a fresh run instead")
+	}
+	return fmt.Errorf("another agy job is already running on conversation %s; wait for it to finish or start a fresh run instead", req.ConversationID)
 }
 
 // reqFromMeta reconstructs the parts of a StartRequest that determine a job's

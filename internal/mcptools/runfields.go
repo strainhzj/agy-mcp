@@ -153,7 +153,7 @@ func disabledRunKeys(pol policy.Policy) map[string]string {
 	if pol.DisableContinueLatest {
 		refused["continue_latest"] = "this server does not accept continue_latest; start a fresh run and restate the context you need"
 	}
-	if !pol.SessionsAllowed() {
+	if !pol.SessionsAllowed() && pol.SessionPolicy != policy.SessionPolicyManagedOnly {
 		refused["conversation_id"] = "this server's session policy does not accept conversation_id; start a fresh run and restate the context you need"
 	}
 	return refused

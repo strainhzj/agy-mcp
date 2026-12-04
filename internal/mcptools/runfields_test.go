@@ -153,6 +153,42 @@ func TestProtectedRunRefusesModeKeyPresence(t *testing.T) {
 	}
 }
 
+// TestManagedOnlyConversationIDReachesHandleResolver pins the tool gate:
+// managed-only advertises conversation_id, so the disabled-key preflight must
+// let it reach the manager's opaque-handle resolver. An invalid handle is
+// refused there (before any job exists), not misreported as a disabled
+// parameter. Removing the managed-only exemption in disabledRunKeys turns
+// this red.
+func TestManagedOnlyConversationIDReachesHandleResolver(t *testing.T) {
+	if !proc.Supported {
+		t.Skip("job supervision unsupported on this platform")
+	}
+	root := canonicalTempDir(t)
+	pol := protectedManagerPolicy(t, root)
+	pol.SessionPolicy = policy.SessionPolicyManagedOnly
+	state := t.TempDir()
+	m := manager.New(config.Config{StateDir: state, Policy: pol})
+	cs := connect(t, m, nil)
+	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      toolAgyRunSync,
+		Arguments: map[string]any{"prompt": "p", "conversation_id": "not-a-handle"},
+	})
+	msg := toolErrorText(err, res)
+	if !strings.Contains(msg, "not a valid session handle") {
+		t.Fatalf("managed-only invalid handle refusal = %q, want resolver error", msg)
+	}
+	if strings.Contains(msg, "refuses the request parameter") {
+		t.Fatalf("managed-only conversation_id was rejected by the disabled-key gate: %q", msg)
+	}
+	ids, lerr := jobstore.New(state).List()
+	if lerr != nil {
+		t.Fatal(lerr)
+	}
+	if len(ids) != 0 {
+		t.Fatalf("invalid handle created job dirs %q", ids)
+	}
+}
+
 // TestProtectedRunSyncRefusesDisabledKeys covers the same gate on
 // agy_run_sync, so the two run tools cannot drift on it: each disabled key is
 // refused by name and leaves no job behind.

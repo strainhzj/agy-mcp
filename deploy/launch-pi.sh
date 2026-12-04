@@ -409,6 +409,8 @@ chmod 555 "$stage/bin/agy-mcp"
         # the service identity if a provider rotates refresh tokens between
         # jobs (see README.md).
         printf '  --ro-bind-try /seed /seed \\\n'
+        printf '  --ro-bind-try /sesslive/current /sesslive/current \\\n'
+        printf '  --bind-try /sessout/current /sessout/current \\\n'
         printf '  --size %s --tmpfs /home/worker/.gemini \\\n' "$PI_GEMINI_TMPFS_BYTES"
     else
         # No service identity provisioned: agy starts unconfigured, and the
@@ -428,7 +430,12 @@ chmod 555 "$stage/bin/agy-mcp"
         # longer binds the snapshot at /workspace, so the supervisor cannot
         # exec with that directory and hands the spelling over via
         # AGY_WORKER_CWD instead (unset falls back to the project root).
-        printf '  /bin/sh -c '\''cd "${AGY_WORKER_CWD:-/workspace}" 2>/dev/null || true; cp -a /seed/. /home/worker/.gemini/ 2>/dev/null || true; exec /agy/agy "$@"'\'' agy "$@"\n'
+        # The session block (AGY_SESSION_IN/OUT, managed-only) merges the
+        # handle's stored subset over the seed after the seed copy, and after
+        # agy exits copies the whitelisted subset back into the capture outbox
+        # (path B, docs/pi-sandbox-hardening.md §3 T6). Without those vars the
+        # block is exactly the old shape: seed, exec, exit with agy's code.
+        printf '  /bin/sh -c '\''cd "${AGY_WORKER_CWD:-/workspace}" 2>/dev/null || true; cp -a /seed/. /home/worker/.gemini/ 2>/dev/null || true; if [ -n "${AGY_SESSION_IN:-}" ] && [ -d "$AGY_SESSION_IN" ]; then cp -a "$AGY_SESSION_IN/." /home/worker/.gemini/ 2>/dev/null || true; fi; if [ -z "${AGY_SESSION_OUT:-}" ]; then exec /agy/agy "$@"; fi; /agy/agy "$@"; rc=$?; for d in brain conversations implicit; do cp -a "/home/worker/.gemini/antigravity-cli/$d" "$AGY_SESSION_OUT/" 2>/dev/null; done; mkdir -p "$AGY_SESSION_OUT/cache" 2>/dev/null; cp -a "/home/worker/.gemini/antigravity-cli/jetbox_summaries_proto.pb" "$AGY_SESSION_OUT/jetbox_summaries_proto.pb" 2>/dev/null; cp -a "/home/worker/.gemini/antigravity-cli/cache/last_conversations.json" "$AGY_SESSION_OUT/cache/last_conversations.json" 2>/dev/null; exit $rc'\'' agy "$@"\n'
     else
         printf '  /agy/agy "$@"\n'
     fi
@@ -511,6 +518,15 @@ else
     : > "$stage/resolv.conf" || die "creating $stage/resolv.conf failed"
 fi
 
+# Path B session channels: per-handle capture outboxes and the live injection
+# subset, both under the state dir. The outer namespace binds them so the
+# control plane populates live/ (inside, through /state) and reads out/, and
+# the inner worker namespace gets live/ read-only and out/ writable through
+# the two fixed binds below (managed-only injects through AGY_SESSION_IN/OUT;
+# disabled/allow instances leave them empty and the channels stay inert).
+mkdir -p "$PI_STATE_DIR/sessions-live" "$PI_STATE_DIR/sessions-out" \
+    || die "creating session channel dirs failed"
+
 # ---------------------------------------------------------------------------
 # Launch the control plane inside the outer namespace.
 # ---------------------------------------------------------------------------
@@ -553,6 +569,8 @@ exec "$PI_BWRAP" \
     --bind "$PI_STATE_DIR" /state \
     --ro-bind "$stage" /stage \
     --ro-bind-try "$PI_CONTROL_DIR/gemini" /seed \
+    --bind "$PI_STATE_DIR/sessions-live" /sesslive \
+    --bind "$PI_STATE_DIR/sessions-out" /sessout \
     $CG_BIND \
     --die-with-parent \
     --new-session \

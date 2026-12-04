@@ -136,6 +136,39 @@ func RemoveSessionRecord(stateDir, handle string) error {
 	return nil
 }
 
+// SessionStateDirName is the per-handle subdirectory (inside sessions/<handle>/)
+// holding the captured session-state subset a managed-only continuation injects
+// into a fresh worker tmpfs (path B, docs/pi-sandbox-hardening.md §3 T6). It
+// sits beside the <handle>.json record; ListSessionHandles skips directories,
+// so the record scan never reads it as a record.
+const SessionStateDirName = "state"
+
+// SessionStateDir returns the per-handle captured-state directory. The handle
+// must have the issued shape: it is a file-system path component here.
+func SessionStateDir(stateDir, handle string) (string, error) {
+	if !ValidSessionHandle(handle) {
+		return "", fmt.Errorf("invalid session handle %q", handle)
+	}
+	return filepath.Join(SessionsDir(stateDir), handle, SessionStateDirName), nil
+}
+
+// RemoveSessionState deletes one handle's captured-state directory. A missing
+// directory removes nothing and reports no error (removal is best effort in
+// GC and in the silent-fork invalidation path).
+func RemoveSessionState(stateDir, handle string) error {
+	dir, err := SessionStateDir(stateDir, handle)
+	if err != nil {
+		return err
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	// Leave the now-empty sessions/<handle>/ parent behind: it holds nothing
+	// sensitive and removing it races nothing, but keeping the layout regular
+	// (one directory per handle that ever held state) reads better on disk.
+	return nil
+}
+
 // ListSessionHandles returns every handle-shaped record name in the sessions
 // directory. Entries that are not handle files (temp files from an interrupted
 // write, operator notes) are skipped: they can never resolve anyway, and GC

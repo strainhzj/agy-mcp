@@ -321,6 +321,16 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 		// wrapper is the only consumer.
 		cmd.Env = append(cmd.Env, "AGY_WORKER_CWD="+m.Cwd)
 	}
+	// Path B session channels (managed-only): appended after the sanitizer on
+	// purpose, same reasoning as the cwd above. Only the generated wrapper
+	// reads them (injection source and capture destination); agy never
+	// interprets them, and a job without them (every non-managed-only job,
+	// and first turns) keeps today's exact behavior.
+	for _, name := range []string{"AGY_SESSION_IN", "AGY_SESSION_OUT"} {
+		if v := os.Getenv(name); v != "" {
+			cmd.Env = append(cmd.Env, name+"="+v)
+		}
+	}
 	cmd.Stdin = devnull
 	cmd.Stderr = errW
 	// agy runs with --output-format stream-json, so stdout is an event stream to

@@ -147,7 +147,37 @@ func (m *Manager) presentConversationID(jobID string, done bool, nativeID string
 		if nativeID == "" {
 			return ""
 		}
-		return m.handleForNative(nativeID, jobID, done)
+		// A continuation job carries a marker binding it to the handle it
+		// continues; its answer is validated against that handle before the
+		// handle is returned (path B's consistency guard: T6 measured that
+		// agy silently forks a new conversation instead of erroring when the
+		// injected subset cannot resolve the id, so without this check a
+		// contextless fork would masquerade as the session).
+		if h := m.continuationHandleFor(jobID); h != "" {
+			if !done {
+				return h
+			}
+			return m.concludeContinuation(jobID, h, nativeID)
+		}
+		h := m.handleForNative(nativeID, jobID, done)
+		// A completed first turn's capture is its handle's initial subset:
+		// bind the minting job to its new handle and sync, so the outbox is
+		// promoted (and any earlier unread capture reaches the store) before
+		// the handle is handed out, regardless of which caller reads first.
+		if h != "" && done {
+			// Bind only when this job actually left a capture outbox. After the
+			// first promotion the outbox is consumed, so repeated Status reads
+			// of the same first turn must not recreate a marker and re-enter
+			// sync forever. A first turn whose wrapper captured nothing has
+			// no initial subset to promote and gets no binding.
+			if _, err := os.Stat(filepath.Join(m.sessionOutDir(), jobID)); err == nil {
+				if err := m.bindJobToHandle(jobID, h); err != nil {
+					log.Printf("session state: bind first turn %s to %s: %v", jobID, h, err)
+				}
+				m.syncSessionState(h)
+			}
+		}
+		return h
 	default:
 		return ""
 	}
@@ -187,8 +217,15 @@ func (m *Manager) gcExpiredSessions() {
 			if err := jobstore.RemoveSessionRecord(m.cfg.StateDir, h); err != nil {
 				log.Printf("session GC: remove %s: %v", h, err)
 			}
+			// The captured subset dies with the record: an expired handle's
+			// state can never be injected again, and leaving it behind would
+			// be unbounded disk under a rotating handle population.
+			if err := jobstore.RemoveSessionState(m.cfg.StateDir, h); err != nil {
+				log.Printf("session GC: remove %s state: %v", h, err)
+			}
 		}
 	}
+	m.sweepOrphanOutboxes()
 }
 
 // enforceStateBudget evicts the store's oldest removable terminal jobs until
@@ -220,7 +257,14 @@ func (m *Manager) enforceStateBudget() {
 		log.Printf("state budget: list jobs: %v", err)
 		return
 	}
-	var total int64
+	// Session records, captured subsets and the two channels are part of
+	// the same bounded state root as jobs (path B is explicitly accounted
+	// against AGY_MCP_STATE_BUDGET). Active handles are not evictable here;
+	// their expiry GC is the reclamation path. Counting them ensures job
+	// eviction makes room for session state instead of letting the two
+	// halves each independently consume a full budget.
+	total := dirSize(jobstore.SessionsDir(m.cfg.StateDir)) +
+		dirSize(m.sessionLiveDir()) + dirSize(m.sessionOutDir())
 	var removable []budgetCandidate
 	for _, id := range ids {
 		if m.ownershipRefused(id) != nil {

@@ -22,8 +22,14 @@ func TestRequestKeyCoversEveryRequestField(t *testing.T) {
 	// IdempotencyKey is the lookup token itself, not part of the run. Priority is
 	// deliberately not identity: it does not change what agy runs, and hashing it
 	// would make a retry that flips priority look like a different request.
-	exempt := map[string]bool{"IdempotencyKey": true, "Priority": true}
+	// sessionHandle is resolved control-plane routing state (path B injection),
+	// not a caller input: it never enters args or persisted meta and must not
+	// change the run's identity.
+	exempt := map[string]bool{"IdempotencyKey": true, "Priority": true, "sessionHandle": true}
 	for f := range reflect.TypeFor[StartRequest]().Fields() {
+		if !f.IsExported() {
+			continue
+		}
 		r := base
 		v := reflect.ValueOf(&r).Elem().FieldByIndex(f.Index)
 		switch v.Kind() {
@@ -48,6 +54,22 @@ func TestRequestKeyCoversEveryRequestField(t *testing.T) {
 		if !changed {
 			t.Errorf("changing %s did not change the key", f.Name)
 		}
+	}
+}
+
+// TestRequestKeyIgnoresResolvedSessionHandle pins that path-B's routing
+// state does not change run identity: it is resolved from the caller's
+// conversation_id and never enters args/meta. Removing sessionHandle from the
+// exempt set would not catch this behavior, so the direct assertion matters.
+func TestRequestKeyIgnoresResolvedSessionHandle(t *testing.T) {
+	base := StartRequest{Prompt: "continue", ConversationID: "native-conv", Cwd: "/repo", Timeout: time.Minute}
+	changed := base
+	changed.sessionHandle = "ah11111111111111111111111111111111"
+	if requestKey(base) != requestKey(changed) {
+		t.Fatal("resolved sessionHandle changed the request key")
+	}
+	if slices.Contains(buildAgyArgs(base), changed.sessionHandle) {
+		t.Fatal("resolved sessionHandle leaked into agy args")
 	}
 }
 

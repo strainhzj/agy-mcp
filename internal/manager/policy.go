@@ -65,7 +65,10 @@ func (m *Manager) checkSessionPolicy(req *StartRequest) error {
 		return err
 	}
 	// The rest of the pipeline (gate key, agy args, meta, serialization) works
-	// on the native id; the caller keeps seeing only the handle it sent.
+	// on the native id; the caller keeps seeing only the handle it sent. The
+	// handle itself rides alongside (sessionHandle) so the path-B injection
+	// channels can stage that handle's session subset at spawn time.
+	req.sessionHandle = req.ConversationID
 	req.ConversationID = native
 	return nil
 }

@@ -12,6 +12,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -148,6 +149,14 @@ type StartRequest struct {
 	ContinueLatest   bool     // resolve cwd's latest conversation before the run
 	Cwd              string   // optional; defaults to process cwd
 	Timeout          time.Duration
+
+	// sessionHandle is the resolved handle a continuation continues:
+	// checkSessionPolicy records it when it swaps the caller's handle for the
+	// native id, and the path-B injection channels use it to stage the
+	// handle's session subset. It is control-plane routing state: it never
+	// enters the args, the gate key or the persisted meta, which is why it
+	// stays unexported.
+	sessionHandle string
 }
 
 // Job is the handle returned to callers.
@@ -891,6 +900,44 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 		return Job{}, fmt.Errorf("record job ownership: %w", err)
 	}
 
+	// Path B session channels (managed-only): every job gets a capture outbox,
+	// and a continuation also gets its handle's stored subset staged into the
+	// sessions-live channel before the worker spawns. Both stages fail the
+	// creation (the dir is removed below the same way): a continuation that
+	// silently lost its subset loses the thread (T6 measured agy's behavior),
+	// and a first turn without a capture leaves its handle nothing to inject.
+	sessionOut := ""
+	sessionIn := ""
+	if m.cfg.Policy.SessionPolicy == policy.SessionPolicyManagedOnly {
+		sessionOut = sessionOutMount + "/" + sessionCurrentName
+		// The wrapper captures into this directory after agy exits; create it
+		// before spawning so a capture never depends on the worker having
+		// mkdir privileges in the outbox root.
+		if err := os.MkdirAll(filepath.Join(m.sessionOutDir(), id), 0o700); err != nil {
+			_ = m.store.Remove(id)
+			m.releaseKey(key)
+			return Job{}, fmt.Errorf("create session capture outbox: %w", err)
+		}
+		// Every managed-only job owns the fixed slots, including first turns
+		// (empty injection, capture only). The owner guard serializes slot
+		// switching with any previous worker that has not finished.
+		if err := m.prepareSessionInjection(id, req.sessionHandle); err != nil {
+			_ = m.store.Remove(id)
+			m.removeContinuationState(id)
+			m.releaseKey(key)
+			return Job{}, fmt.Errorf("stage session subset: %w", err)
+		}
+		if req.sessionHandle != "" {
+			if err := m.markContinuation(id, req.sessionHandle); err != nil {
+				_ = m.store.Remove(id)
+				m.removeContinuationState(id)
+				m.releaseKey(key)
+				return Job{}, fmt.Errorf("mark continuation: %w", err)
+			}
+			sessionIn = sessionLiveMount + "/" + sessionCurrentName
+		}
+	}
+
 	cmd := exec.Command(m.cfg.SupervisorExe, "run-job", dir)
 	// SanitizeEnv strips the control-plane variables (the bearer token and the
 	// rest of this server's configuration namespace) from what the supervisor,
@@ -898,6 +945,15 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 	// run with this environment (MEASURED against agy 1.5.17), so the token
 	// would otherwise be readable from a hook the job's cwd invited in.
 	cmd.Env = config.SanitizeEnv(os.Environ())
+	if sessionOut != "" {
+		// Appended after the sanitizer on purpose: the session channels are
+		// wrapper-only consumers (like AGY_WORKER_CWD below) - only the
+		// generated agy-wrapped reads them.
+		cmd.Env = append(cmd.Env, sessionEnvOut+"="+sessionOut)
+		if sessionIn != "" {
+			cmd.Env = append(cmd.Env, sessionEnvIn+"="+sessionIn)
+		}
+	}
 	// Detach stdio: supervisor must not inherit the manager's stdout (the
 	// JSON-RPC stream in stdio mode).
 	cmd.Stdin = nil
@@ -910,6 +966,7 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 		// No supervisor was spawned, so the just-created job dir is a never-started
 		// orphan; remove it now rather than leaving it for a later GarbageCollect.
 		_ = m.store.Remove(id)
+		m.removeContinuationState(id)
 		m.releaseKey(key)
 		return Job{}, fmt.Errorf("spawn supervisor: %w", err)
 	}

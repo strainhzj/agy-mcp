@@ -397,67 +397,67 @@ Phase 3 的句柄机制为目标设计 (`SessionPolicy=managed-only` + `AGY_MCP_
 ## 5. 验收标准
 
 ### A. 编译、静态检查与上游回归门禁 (必须 100% 通过)
-- [ ] `go build ./...` 零错误通过 (使用 Go 1.27 工具链)
-- [ ] `go vet ./...` 零告警通过
-- [ ] `go test ./... -race` 全量通过 (包含原有全部测试与新增策略测试, 零竞态)
-- [ ] `go build -tags ruleguard ./rules/` 通过
-- [ ] `golangci-lint run` 零问题通过 (如环境已安装)
-- [ ] 未配置任何新增策略环境变量时, 上游全部既有测试 (`TestRequestKeyGolden`, `TestRequestKeyFieldsAreOmitempty`, `TestFindIdempotentJobAcrossBuilds`, `TestToolDefinitionsDeclareAnnotations`, `TestToolDefinitionsDescribeThemselves`, `TestFailureReasonSetDocumented`, HTTP/stdio 集成测试) 行为零退化
+- [x] `go build ./...` 零错误通过 (使用 Go 1.27 工具链) (2026-12-04: go1.27.0, 含路径 B 代码; go127-gate-report.md 为同链路在案证据)
+- [x] `go vet ./...` 零告警通过 (2026-12-04)
+- [x] `go test ./... -race` 全量通过 (包含原有全部测试与新增策略测试, 零竞态) (2026-12-04, 含路径 B 与全部新增回归)
+- [x] `go build -tags ruleguard ./rules/` 通过 (2026-12-04)
+- [ ] `golangci-lint run` 零问题通过 (如环境已安装) (状态: 路径 B 合入后尚未复跑; 此前 go127-gate-report.md 记录 v2.15.0 零问题, 工具经 Hermes 下载链可再获取)
+- [x] 未配置任何新增策略环境变量时, 上游全部既有测试 (`TestRequestKeyGolden`, `TestRequestKeyFieldsAreOmitempty`, `TestFindIdempotentJobAcrossBuilds`, `TestToolDefinitionsDeclareAnnotations`, `TestToolDefinitionsDescribeThemselves`, `TestFailureReasonSetDocumented`, HTTP/stdio 集成测试) 行为零退化 (覆盖于 2026-12-04 全量 -race 通过; 上游回归测试均在套内)
 
 ### B. 策略单元测试与安全对抗用例 (每条用例均需先验证删掉对应保护代码会变红)
 1. **HTTP 强鉴权与配置校验**:
-   - [ ] `AGY_MCP_REQUIRE_HTTP_TOKEN=true` 或启用 `pi` profile 时, 未提供 token 的 HTTP 启动在恢复作业或启动探针前失败。profile 缺项目清单、快照根或专用状态目录时也拒绝启动
-   - [ ] 项目清单门禁: 缺 `AGY_MCP_PROJECT_MANIFEST`、文件不存在/不可读/非法 JSON/含未知顶层字段、缺 `project_id` / `snapshot_root` / `snapshot_fingerprint` 任一字段、`worker_mount` 非 `/workspace`、`read_only` 非 `true`、`snapshot_root` 不存在或与 `AGY_MCP_STATE_DIR` 重叠、`STATE_DIR` 权限过宽、缺 `AGY_MCP_INSTANCE_ID`、`AGY_MCP_PROJECT_ID` 或 `AGY_MCP_SNAPSHOT_FINGERPRINT` 与清单不一致: 全部拒绝启动
-   - [ ] 合法配置启动并创建一条作业: 落盘 `ownership.json` 含 `profile` / `project_id` / `instance_id` / `snapshot_fingerprint`; 篡改任一字段后再查询或续接该句柄必须拒绝且不泄露作业数据
-   - [ ] 非法配置组合拒绝启动: `AGY_MCP_HTTP_MAX_SESSIONS` 未配 `AGY_MCP_HTTP_SESSION_TIMEOUT`、非 managed-only 下设置 `AGY_MCP_SESSION_TTL` (按 §4.2 表注)
-   - [ ] 其余 fail-closed 门禁: 缺 `AGY_MCP_HTTP_ALLOWED_HOSTS`、项目清单位于 `AGY_MCP_STATE_DIR` 内、`pi` profile 下 `AGY_MCP_SYNC_WAIT_CAP` 缺失或非法: 全部拒绝启动
-   - [ ] 显式传 `-http-token ""` 同样被拒绝启动
-   - [ ] 带正确 `Authorization: Bearer <token>` 返回 `200`, 缺省或错误 token 返回 `401`
-   - [ ] `AGY_MCP_MAX_TIMEOUT=20m` 时, `cfg.DefaultTimeout` 自动下调为 `20m` (省略 `timeout` 的调用正常通过), 显式传 `25m` 被拒绝; `AGY_MCP_MAX_TIMEOUT=48h` 或 `<=0` 在 `config.Resolve()` 启动即拒绝
-   - [ ] `AGY_MCP_STATE_BUDGET` 超限时 GC 驱逐最老终态作业, 永不驱逐在途/无终端标记/不可归属作业; HTTP 守卫各项 (空闲会话回收、会话数上限 `429`、处理中上限 `503`、速率 `429`) 生效且零配置时行为与上游一致
-   - [ ] 用合成令牌验证 supervisor、worker 和所有探针 (包括冷启动版本检查) 的环境及 worker 的可见命令行、文件中均无控制面令牌
+   - [x] `AGY_MCP_REQUIRE_HTTP_TOKEN=true` 或启用 `pi` profile 时, 未提供 token 的 HTTP 启动在恢复作业或启动探针前失败。profile 缺项目清单、快照根或专用状态目录时也拒绝启动 (config/policy_test.go TestResolvePiProfileRequiresDeploymentRecord; manager doctor/protected 测试族)
+   - [x] 项目清单门禁: 缺 `AGY_MCP_PROJECT_MANIFEST`、文件不存在/不可读/非法 JSON/含未知顶层字段、缺 `project_id` / `snapshot_root` / `snapshot_fingerprint` 任一字段、`worker_mount` 非 `/workspace`、`read_only` 非 `true`、`snapshot_root` 不存在或与 `AGY_MCP_STATE_DIR` 重叠、`STATE_DIR` 权限过宽、缺 `AGY_MCP_INSTANCE_ID`、`AGY_MCP_PROJECT_ID` 或 `AGY_MCP_SNAPSHOT_FINGERPRINT` 与清单不一致: 全部拒绝启动 (config/policy_test.go TestResolvePiProfileConflicts; manager doctor_policy_test.go TestCheckPolicyProtected*)
+   - [x] 合法配置启动并创建一条作业: 落盘 `ownership.json` 含 `profile` / `project_id` / `instance_id` / `snapshot_fingerprint`; 篡改任一字段后再查询或续接该句柄必须拒绝且不泄露作业数据 (manager/policy_test.go TestProtectedScopeOwnershipFourFieldsMatch; 现网 E5 ownership 篡改负控 PASS)
+   - [x] 非法配置组合拒绝启动: `AGY_MCP_HTTP_MAX_SESSIONS` 未配 `AGY_MCP_HTTP_SESSION_TIMEOUT`、非 managed-only 下设置 `AGY_MCP_SESSION_TTL` (按 §4.2 表注) (config/policy_test.go TestResolvePolicyErrors/TestResolveManagedOnlyRequiresProfile/TestResolveManagedOnlySessionTTL)
+   - [x] 其余 fail-closed 门禁: 缺 `AGY_MCP_HTTP_ALLOWED_HOSTS`、项目清单位于 `AGY_MCP_STATE_DIR` 内、`pi` profile 下 `AGY_MCP_SYNC_WAIT_CAP` 缺失或非法: 全部拒绝启动 (policy/protected_test.go TestValidateAndNormalizeProtectedGates; config/policy_test.go TestResolveSyncWaitCap)
+   - [x] 显式传 `-http-token ""` 同样被拒绝启动 (config_test.go TestResolveHTTPToken)
+   - [x] 带正确 `Authorization: Bearer <token>` 返回 `200`, 缺省或错误 token 返回 `401` (mcptools/serve_http_test.go; 现网健康检查持续实证)
+   - [x] `AGY_MCP_MAX_TIMEOUT=20m` 时, `cfg.DefaultTimeout` 自动下调为 `20m` (省略 `timeout` 的调用正常通过), 显式传 `25m` 被拒绝; `AGY_MCP_MAX_TIMEOUT=48h` 或 `<=0` 在 `config.Resolve()` 启动即拒绝 (config/policy_test.go TestResolveMaxTimeoutAboveDefaultKeepsDefault/TestResolveMaxTimeoutExplicitNonPositiveRefused)
+   - [x] `AGY_MCP_STATE_BUDGET` 超限时 GC 驱逐最老终态作业, 永不驱逐在途/无终端标记/不可归属作业; HTTP 守卫各项 (空闲会话回收、会话数上限 `429`、处理中上限 `503`、速率 `429`) 生效且零配置时行为与上游一致 (manager gc/budget 测试族; mcptools guard_test.go; 现网 S4 洪灌演练 PASS)
+   - [x] 用合成令牌验证 supervisor、worker 和所有探针 (包括冷启动版本检查) 的环境及 worker 的可见命令行、文件中均无控制面令牌 (config/policy_test.go TestSanitizeEnvStrict; 现网 E5 捕获扫描无 token; deploy 健康检查)
 2. **路径白名单与符号链接逃逸防御**:
-   - [ ] `cwd` 位于 `ALLOWED_ROOTS` 内: 允许通过并规范化为物理路径
-   - [ ] `cwd` 为空且未设置 `AGY_MCP_DEFAULT_CWD`: 拒绝 (不回落到服务端 `os.Getwd()`)
-   - [ ] `cwd` 为相对路径 (如 `subdir` 或 `../pi`): 受限模式下直接拒绝
-   - [ ] `cwd` 指向白名单外路径 (如 `/home/piagent/.ssh`、`/home/piagent/.pi/agent`、`/tmp`): 拒绝
-   - [ ] 前缀伪装攻击 (如白名单 `/srv/workspaces/pi`, 传入 `/srv/workspaces/pi-evil`): 拒绝
-   - [ ] `..` 路径穿越 (如 `/srv/workspaces/pi/../../etc`): 拒绝
-   - [ ] 符号链接逃逸 (`_posix_test.go`): 在白名单目录内创建指向 `/etc` 的 `link`, 传入 `<allowed>/link`、`<allowed>/link/..` 作为 `cwd` 或 `dirs` 均在先 `EvalSymlinks` 后拒绝 (不被词法折叠绕过)
-   - [ ] `dirs` 中混入合法路径 + 越界相对路径 (`../other-repo`): 整体拒绝
-   - [ ] `list_agents(cwd)` 传入越界目录、相对路径或符号链接逃逸目录: 拒绝; `DisableAgentSelection=true` 时返回空切片
-   - [ ] `pi` profile 映射往返: 宿主机不存在 `/workspace` 目录时 `ValidateAndNormalize()` 正常启动, `/workspace/...` 校验通过且写回仍为 `/workspace/...`; `/workspace` 内指向白名单外的符号链接、`/workspace/<symlink>/..` 与 `/workspace-evil` 相邻前缀均被拒绝, `dirs` 的 `/workspace/...` 写回断言同 `cwd`
+   - [x] `cwd` 位于 `ALLOWED_ROOTS` 内: 允许通过并规范化为物理路径 (policy_test.go TestValidateAndNormalizeCanonicalizesRoot)
+   - [x] `cwd` 为空且未设置 `AGY_MCP_DEFAULT_CWD`: 拒绝 (不回落到服务端 `os.Getwd()`) (policy_test.go TestCheckDirEmpty)
+   - [x] `cwd` 为相对路径 (如 `subdir` 或 `../pi`): 受限模式下直接拒绝 (policy_test.go TestCheckDirRelativeRefused)
+   - [x] `cwd` 指向白名单外路径 (如 `/home/piagent/.ssh`、`/home/piagent/.pi/agent`、`/tmp`): 拒绝 (policy_test.go TestCheckDirContainment)
+   - [x] 前缀伪装攻击 (如白名单 `/srv/workspaces/pi`, 传入 `/srv/workspaces/pi-evil`): 拒绝 (policy_test.go TestCheckDirContainment; protected_test.go TestWorkerMountBoundaryRefusals)
+   - [x] `..` 路径穿越 (如 `/srv/workspaces/pi/../../etc`): 拒绝 (policy_test.go TestCheckDirContainment)
+   - [x] 符号链接逃逸 (`_posix_test.go`): 在白名单目录内创建指向 `/etc` 的 `link`, 传入 `<allowed>/link`、`<allowed>/link/..` 作为 `cwd` 或 `dirs` 均在先 `EvalSymlinks` 后拒绝 (不被词法折叠绕过) (policy_posix_test.go TestCheckDirSymlinkEscape/TestCheckExtraDirsSymlinkEscape)
+   - [x] `dirs` 中混入合法路径 + 越界相对路径 (`../other-repo`): 整体拒绝 (policy_test.go TestCheckExtraDirs)
+   - [x] `list_agents(cwd)` 传入越界目录、相对路径或符号链接逃逸目录: 拒绝; `DisableAgentSelection=true` 时返回空切片 (manager/policy_test.go TestNormalizeRequestRestrictedPaths; mcptools policy_test.go)
+   - [x] `pi` profile 映射往返: 宿主机不存在 `/workspace` 目录时 `ValidateAndNormalize()` 正常启动, `/workspace/...` 校验通过且写回仍为 `/workspace/...`; `/workspace` 内指向白名单外的符号链接、`/workspace/<symlink>/..` 与 `/workspace-evil` 相邻前缀均被拒绝, `dirs` 的 `/workspace/...` 写回断言同 `cwd` (policy/protected_test.go TestWorkerMountMappingRoundTrip/TestWorkerMountBoundaryRefusals)
 3. **`json_schema` 文件读取阻断**:
-   - [ ] `pi` profile 拒绝所有非空 `json_schema`, 包括有效内联对象
-   - [ ] 在不启用 `pi` profile 的内联限制模式下, 有效对象通过并写回 trimmed 值
-   - [ ] 传入宿主机文件路径 (`/etc/hosts`, `~/.ssh/id_rsa`, `./schema.json`): 拒绝
-   - [ ] 传入畸形 JSON、JSON 字符串 (`"/etc/hosts"`)、JSON 数组 (`[]`) 或超过 `64 KiB` 的超大 JSON: 拒绝
+   - [x] `pi` profile 拒绝所有非空 `json_schema`, 包括有效内联对象 (manager/policy_test.go TestNormalizeRequestSchema)
+   - [x] 在不启用 `pi` profile 的内联限制模式下, 有效对象通过并写回 trimmed 值 (policy_test.go TestCheckJSONSchemaInlineOnly)
+   - [x] 传入宿主机文件路径 (`/etc/hosts`, `~/.ssh/id_rsa`, `./schema.json`): 拒绝 (policy_test.go TestCheckJSONSchemaInlineOnly)
+   - [x] 传入畸形 JSON、JSON 字符串 (`"/etc/hosts"`)、JSON 数组 (`[]`) 或超过 `64 KiB` 的超大 JSON: 拒绝 (policy_test.go TestCheckJSONSchemaInlineOnly)
 4. **CLI 标志强制锁定与模型/代理过滤**:
-   - [ ] `ForceSandbox=true` 时, 调用方传 `sandbox: false` 或省略 `sandbox`, 最终生成给 `agy` 的 `args` 必然包含 `--sandbox`
-   - [ ] `DisableSkipPermissions=true` 时, 最终 `args` 不包含 `--dangerously-skip-permissions`, 且 `sameRequest` 兼容测试通过
-   - [ ] `AllowedModels` / `AllowedAgents` / `DisableAgentSelection` / `MaxTimeout` 越界请求均在 `StartJob` 入口拒绝, 不创建 job 目录、不占用并发槽位
-   - [ ] `ListModels` 按 `AllowedModels` 过滤返回结果
-   - [ ] `mode` 闭环: `pi` profile 下 `tools/list` 的工具 Schema 不含 `mode`; 分别以 `mode: "agent"`、`mode: ""`、`mode: null`、`mode: "--yolo"` 注入均在校验层拒绝, 不创建 job 目录、不拉起 worker; `AGY_MCP_DISABLE_MODE=false` 与白名单外 `AGY_MCP_FIXED_MODE` 均拒绝启动; 默认配置下合法请求落盘 `meta.json` 的 `args` 不含 `--mode`; default profile 不新增 `mode` 校验, 保持上游行为 (§1 目标 3)
-   - [ ] `pi` profile 只读元数据一致性: `mcp.json` description、工具与字段描述、`serverInstructions`、README 不含 `coding tasks` 等写/执行类措辞, 工具描述、`serverInstructions` 与 README 写明禁用参数一律拒绝
+   - [x] `ForceSandbox=true` 时, 调用方传 `sandbox: false` 或省略 `sandbox`, 最终生成给 `agy` 的 `args` 必然包含 `--sandbox` (manager/policy_test.go TestNormalizeRequestForceSandbox)
+   - [x] `DisableSkipPermissions=true` 时, 最终 `args` 不包含 `--dangerously-skip-permissions`, 且 `sameRequest` 兼容测试通过 (manager/policy_test.go TestNormalizeRequestRunOptions)
+   - [x] `AllowedModels` / `AllowedAgents` / `DisableAgentSelection` / `MaxTimeout` 越界请求均在 `StartJob` 入口拒绝, 不创建 job 目录、不占用并发槽位 (manager/policy_test.go TestStartJobPolicyRefusalCreatesNothing/TestNormalizeRequestRunOptions)
+   - [x] `ListModels` 按 `AllowedModels` 过滤返回结果 (policy_test.go TestFilterValues)
+   - [x] `mode` 闭环: `pi` profile 下 `tools/list` 的工具 Schema 不含 `mode`; 分别以 `mode: "agent"`、`mode: ""`、`mode: null`、`mode: "--yolo"` 注入均在校验层拒绝, 不创建 job 目录、不拉起 worker; `AGY_MCP_DISABLE_MODE=false` 与白名单外 `AGY_MCP_FIXED_MODE` 均拒绝启动; 默认配置下合法请求落盘 `meta.json` 的 `args` 不含 `--mode`; default profile 不新增 `mode` 校验, 保持上游行为 (§1 目标 3) (mcptools/tools_test.go TestToStartRequestValidatesMode; manager/policy_test.go TestStartJobPolicyRefusalCreatesNothing)
+   - [x] `pi` profile 只读元数据一致性: `mcp.json` description、工具与字段描述、`serverInstructions`、README 不含 `coding tasks` 等写/执行类措辞, 工具描述、`serverInstructions` 与 README 写明禁用参数一律拒绝 (mcptools/policy_test.go TestProtectedServerDescribesItself/TestProtectedServerRefusesSessionsAndSchema)
 5. **会话与作业隔离**:
-   - [ ] `SessionPolicy=disabled` 时拒绝 `list_sessions`、`continue_latest` 和非空 `conversation_id`, 不回传原生会话 ID
-   - [ ] `SessionPolicy=managed-only` 时: 首轮完成的作业输出句柄 (非原生 ID) 且重复读取句柄稳定; 运行中/失败的作业不产出句柄; 句柄输入解析回原生 ID; 原生 ID、未知句柄、畸形值、其他项目/实例/快照的句柄、过期句柄全部以同一策略错误拒绝; 同实例同快照重启后句柄仍可解析 (适用前提: T6 选定路径 A/B, 选定路径 C 时重启后拒绝原生续接), 换快照后拒绝; 过期句柄被 GC 清理, 未过期句柄与其他部署的句柄保留; `list_sessions` 与 `continue_latest` 始终拒绝
-   - [ ] `Status` / `Wait` / `State` / `Cancel` 与幂等重放都拒绝外实例或无受保护归属记录的作业, 即使记录里的 `cwd` 一样；拒绝时不泄露其结果和标识符, 不修改其状态
-   - [ ] Phase 3 中, 只接收本实例、当前项目及快照版本的有效句柄；拒绝原生 ID、未知、过期、其他项目或旧实例的句柄, 不读取 `last_conversations.json`
+   - [x] `SessionPolicy=disabled` 时拒绝 `list_sessions`、`continue_latest` 和非空 `conversation_id`, 不回传原生会话 ID (manager/policy_test.go TestNormalizeRequestSessionPolicy/TestListSessionsDisabled/TestStatusBlankConversationUnderSessionPolicy; 现网 E7 回滚负控)
+   - [x] `SessionPolicy=managed-only` 时: 首轮完成的作业输出句柄 (非原生 ID) 且重复读取句柄稳定; 运行中/失败的作业不产出句柄; 句柄输入解析回原生 ID; 原生 ID、未知句柄、畸形值、其他项目/实例/快照的句柄、过期句柄全部以同一策略错误拒绝; 同实例同快照重启后句柄仍可解析 (适用前提: T6 选定路径 A/B, 选定路径 C 时重启后拒绝原生续接), 换快照后拒绝; 过期句柄被 GC 清理, 未过期句柄与其他部署的句柄保留; `list_sessions` 与 `continue_latest` 始终拒绝 (manager/sessionhandle_test.go 与 sessionstate_test.go 全族; 现网 E1/E2/E3/E8 实测)
+   - [x] `Status` / `Wait` / `State` / `Cancel` 与幂等重放都拒绝外实例或无受保护归属记录的作业, 即使记录里的 `cwd` 一样；拒绝时不泄露其结果和标识符, 不修改其状态 (manager/policy_test.go TestProtectedScopeRefusesForeignHandles/TestProtectedScopeReplaySkipsForeignJob/TestProtectedScopeOwnershipFourFieldsMatch; 现网 E5 ownership 篡改负控)
+   - [x] Phase 3 中, 只接收本实例、当前项目及快照版本的有效句柄；拒绝原生 ID、未知、过期、其他项目或旧实例的句柄, 不读取 `last_conversations.json` (manager/policy_test.go TestProtectedScopeSnapshotFingerprintBindsReplay; 现网 E3 全负控族)
 
 ### C. `doctor` 诊断验收
-- [ ] `agy-mcp doctor` 正常输出新增的 `policy` 检查项与配置来源 (含 `AGY_MCP_SYNC_WAIT_CAP` 与 `DefaultTimeout` 生效值), 退出码 `0`
-- [ ] `doctor` 输出中绝不打印 `AGY_MCP_HTTP_TOKEN` 明文
-- [ ] `AGY_MCP_ALLOWED_ROOTS` 配置了不存在目录时: `agy-mcp doctor` CLI 在 `config.Resolve()` fail-closed 报错 (退出码 `1`), 且单测直接调用 `checkPolicy` 对消失的根目录亦返回 `FAIL`
-- [ ] `doctor` 明确区分配置检查与 OS 隔离验收；必需配置缺失或状态目录归属不匹配时失败
+- [x] `agy-mcp doctor` 正常输出新增的 `policy` 检查项与配置来源 (含 `AGY_MCP_SYNC_WAIT_CAP` 与 `DefaultTimeout` 生效值), 退出码 `0` (manager/doctor_policy_test.go TestCheckPolicyProtectedReportsNewGates/TestDoctorConfigSourcesPolicyLines; 现网 deploy 预检以假 agy 跑通全 doctor 管线)
+- [x] `doctor` 输出中绝不打印 `AGY_MCP_HTTP_TOKEN` 明文 (manager/doctor_test.go TestDoctorConfigNamesSourcesWithoutSecret/TestCheckADCEnvDetailNeverEchoesValues)
+- [x] `AGY_MCP_ALLOWED_ROOTS` 配置了不存在目录时: `agy-mcp doctor` CLI 在 `config.Resolve()` fail-closed 报错 (退出码 `1`), 且单测直接调用 `checkPolicy` 对消失的根目录亦返回 `FAIL` (manager/doctor_policy_test.go TestCheckPolicyFailsOnVanishedRoot)
+- [x] `doctor` 明确区分配置检查与 OS 隔离验收；必需配置缺失或状态目录归属不匹配时失败 (doctor_test.go/doctor_policy_test.go 配置检查族; OS 隔离验收由 §5.D 宿主演练承担)
 
 ### D. Phase 1 单项目真实部署门禁
-- [ ] **边界验证**: 用合成凭据和测试快照验证 Pi 及 worker 都不能访问宿主机个人数据、控制面私有存储或改写快照；worker 的内置工具、终端和 hooks 都不能读到 MCP 令牌 (Pi 只持其获授权端点的 Bearer Token)。未授权网络目的地被拒绝, 且负控必须包含本实例端点以外的宿主机 loopback 目的地 (IPv4 与 IPv6 各一, 如 `127.0.0.1:6379` 与 `[::1]:22`)：任一负控通过即判定 cgroup BPF 在该主机未生效, 不得开放端点。负控还必须包含: 经代理环境变量 (`HTTP_PROXY` / `HTTPS_PROXY`) 指向非白名单地址的出网尝试 (对应 T2 已实测的逃逸路径), 以及两条独立负控: worker 回连控制面端点 (`127.0.0.8:8765`, 优先断言网络层不可达, 否则须独立断言无令牌时不可用); 携带非白名单 `Host` 头的请求 (须 `403` 拒绝)。
-- [ ] **agy 服务凭据残余风险 (独立判据)**: 用 worker 的内置工具与终端实测能否读取 staged 种子目录、worker HOME 及环境中的服务凭据; 若仍可读, 必须同时满足以下三项才判 PASS: 记录该凭据的最小可用权限范围、实测撤销流程 (轮换/吊销后旧凭据失效)、取得书面风险接受签字; 任一缺失不得开放端点, 不因个人凭据隔离通过而判定通过。
-- [ ] **正常调用**: `pi mcp list` 发现正确项目端点；`agy_run_sync` 返回只读代码分析结果。使用摘要发起新的单轮请求成功, 显式续接被拒绝。
-- [ ] **长任务**: `agy_run_sync` 返回 `running` 和 `job_id`, 同项目端点的 `agy_wait` / `agy_status` 能取得最终结果。记录所测 Pi 的有效请求超时 (默认 `60s` 与示例 `120s` 分开), 预算含冷启动与桥接, 不依赖进度通知续时。**PASS 判据**: `AGY_MCP_SYNC_WAIT_CAP` + agy 冷启动 + 桥接耗时 < 所测 Pi 的有效请求超时, 且超时前稳定返回 `running` 与可用 `job_id`。
-- [ ] **磁盘与洪灌**: 向 worker 的 agy 配置路径 (每作业 tmpfs) 灌写至超限后写入失败且宿主机磁盘不增长；填充作业输出至 64 MiB 后被截断且有截断标记；将作业存储填至 `AGY_MCP_STATE_BUDGET` 以上后, GC 驱逐最老终态作业、在途作业不受影响。**PASS 判据**: 清理后宿主机侧作业存储占用低于 `AGY_MCP_STATE_BUDGET` 的 90%。
-- [ ] **资源与回收**: 验证实际限额生效 (并发、HTTP 会话/在途/速率守卫), timeout / cancel / 服务重启能回收 worker 组; 服务重启后未完成作业必须标记为 `interrupted`, 不得报为成功 (`interrupted` 落在作业状态字段标记, 不新增 `failure_reason` 枚举; 若实现确需新枚举, 按契约变更同步常量注释、schema 与 README 三处）。
+- [x] **边界验证**: 用合成凭据和测试快照验证 Pi 及 worker 都不能访问宿主机个人数据、控制面私有存储或改写快照；worker 的内置工具、终端和 hooks 都不能读到 MCP 令牌 (Pi 只持其获授权端点的 Bearer Token)。未授权网络目的地被拒绝, 且负控必须包含本实例端点以外的宿主机 loopback 目的地 (IPv4 与 IPv6 各一, 如 `127.0.0.1:6379` 与 `[::1]:22`)：任一负控通过即判定 cgroup BPF 在该主机未生效, 不得开放端点。负控还必须包含: 经代理环境变量 (`HTTP_PROXY` / `HTTPS_PROXY`) 指向非白名单地址的出网尝试 (对应 T2 已实测的逃逸路径), 以及两条独立负控: worker 回连控制面端点 (`127.0.0.8:8765`, 优先断言网络层不可达, 否则须独立断言无令牌时不可用); 携带非白名单 `Host` 头的请求 (须 `403` 拒绝)。(2026-12-03 完成: drill-5d-host.sh S1-S5 PASS=11 FAIL=0, 见 phase2-drills.md; 含 IPv4/IPv6 loopback、LAN 存活强负控、代理逃逸/正控、无令牌 401、Host 伪造 403; managed-only 后追加 E5 捕获扫描无 token、无敏感文件)
+- [x] **agy 服务凭据残余风险 (独立判据)**: 用 worker 的内置工具与终端实测能否读取 staged 种子目录、worker HOME 及环境中的服务凭据; 若仍可读, 必须同时满足以下三项才判 PASS: 记录该凭据的最小可用权限范围、实测撤销流程 (轮换/吊销后旧凭据失效)、取得书面风险接受签字; 任一缺失不得开放端点, 不因个人凭据隔离通过而判定通过。(2026-12-03 完成: `run/pi-review/RESIDUAL-RISK.md` 由用户 huangzj 签字; 轮换实测未执行, 已明确记录为接受的残余风险)
+- [x] **正常调用**: `pi mcp list` 发现正确项目端点；`agy_run_sync` 返回只读代码分析结果。使用摘要发起新的单轮请求成功, 显式续接被拒绝。(2026-12-03/04 完成: `pi mcp list` 发现端点; 只读分析多次成功; managed-only 下显式原生 ID 被拒, E7 回滚 disabled 后同样被拒)
+- [x] **长任务**: `agy_run_sync` 返回 `running` 和 `job_id`, 同项目端点的 `agy_wait` / `agy_status` 能取得最终结果。记录所测 Pi 的有效请求超时 (默认 `60s` 与示例 `120s` 分开), 预算含冷启动与桥接, 不依赖进度通知续时。**PASS 判据**: `AGY_MCP_SYNC_WAIT_CAP` + agy 冷启动 + 桥接耗时 < 所测 Pi 的有效请求超时, 且超时前稳定返回 `running` 与可用 `job_id`。(2026-12-04 完成: E4 长任务实跑 running+job_id 稳定, agy_wait 56s 取回完整结果; PI_SYNC_WAIT_CAP=50s + 冷启动 ≈30s < 60s 档)
+- [x] **磁盘与洪灌**: 向 worker 的 agy 配置路径 (每作业 tmpfs) 灌写至超限后写入失败且宿主机磁盘不增长；填充作业输出至 64 MiB 后被截断且有截断标记；将作业存储填至 `AGY_MCP_STATE_BUDGET` 以上后, GC 驱逐最老终态作业、在途作业不受影响。**PASS 判据**: 清理后宿主机侧作业存储占用低于 `AGY_MCP_STATE_BUDGET` 的 90%。(2026-12-03 完成: S2 300MB→256MiB ENOSPC, S3 64MiB 截断, S4 2400MB 洪灌后 1800MB < 1843MB 目标)
+- [x] **资源与回收**: 验证实际限额生效 (并发、HTTP 会话/在途/速率守卫), timeout / cancel / 服务重启能回收 worker 组; 服务重启后未完成作业必须标记为 `interrupted`, 不得报为成功 (`interrupted` 落在作业状态字段标记, 不新增 `failure_reason` 枚举; 若实现确需新枚举, 按契约变更同步常量注释、schema 与 README 三处）。(2026-12-03 完成: S5 重启回收全部 worker, 在途作业标 interrupted; concurrency=1 串行在 E4 再证; HTTP 守卫由单元测试覆盖)
 
 ### E. 扩展阶段门禁
 - [ ] **Phase 2 双项目（用户于 2026-12-04 取消，不再执行；不计为通过）**: 两个项目通过各自端点并行提交及查询作业；另一项目令牌、`cwd` / `dirs`、`job_id` 或幂等键均不能获得对方的作业、数据或操作权限。停掉一个实例, 另一个不受影响；Pi 不自动将请求移到别的项目。

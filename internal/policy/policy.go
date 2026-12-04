@@ -43,10 +43,11 @@ const (
 	// accepted. Never combined with a protected profile.
 	SessionPolicyAllow SessionPolicy = "allow"
 	// SessionPolicyManagedOnly accepts only opaque conversation handles this
-	// instance issued for its own project (the protected session index). It
-	// requires the Phase 3 handle machinery, which is not implemented yet, so
-	// a managed-only instance currently refuses every conversation_id and
-	// keeps list_sessions disabled until that index exists.
+	// instance issued for its own project (the protected session index). The
+	// handle machinery is implemented and acceptance-tested (path B, see
+	// docs/pi-sandbox-hardening.md §3 T6 and §5.E); managed-only injects the
+	// captured whitelisted subset into continuations and resolves only its
+	// own unexpired handles.
 	SessionPolicyManagedOnly SessionPolicy = "managed-only"
 	// SessionPolicyDisabled turns session continuation off: list_sessions
 	// returns a policy error, continue_latest is refused, and a non-empty

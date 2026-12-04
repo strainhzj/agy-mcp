@@ -494,6 +494,23 @@ chmod 555 "$stage/bin/agy-wrapped"
 } > "$stage/launch.sh"
 chmod 555 "$stage/launch.sh"
 
+# Stage a private copy of the host resolver configuration and bind THAT into
+# the outer namespace, never the live /etc/resolv.conf: NetworkManager (and
+# friends) replace that file by rename or bind-slap, and a host-side mount
+# event propagates into this long-lived namespace and covers the pinned bind
+# (MEASURED 2026-12-04: a 10:26 rewrite left the running instance's outer
+# bind dangling; every worker spawn then failed with bwrap "Can't bind mount
+# ... resolv.conf ... No such file or directory" until the next service
+# restart). A staged copy owned by the launcher's user is immune to host-side
+# mount churn and refreshes on every restart, which is the only moment the
+# outer namespace is rebuilt anyway. The copy is mandatory when the host file
+# exists: a silently missing resolver config would degrade every worker.
+if [ -e /etc/resolv.conf ]; then
+    cp /etc/resolv.conf "$stage/resolv.conf" || die "staging /etc/resolv.conf failed"
+else
+    : > "$stage/resolv.conf" || die "creating $stage/resolv.conf failed"
+fi
+
 # ---------------------------------------------------------------------------
 # Launch the control plane inside the outer namespace.
 # ---------------------------------------------------------------------------
@@ -525,7 +542,7 @@ exec "$PI_BWRAP" \
     --dev /dev \
     --proc /proc \
     --ro-bind-try /etc/ssl /etc/ssl \
-    --ro-bind-try /etc/resolv.conf /etc/resolv.conf \
+    --ro-bind "$stage/resolv.conf" /etc/resolv.conf \
     --ro-bind-try /etc/hosts /etc/hosts \
     --ro-bind-try /etc/nsswitch.conf /etc/nsswitch.conf \
     --ro-bind-try /etc/passwd /etc/passwd \

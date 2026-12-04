@@ -75,17 +75,23 @@
 | **T4: `--json-schema` 内联 vs 同名文件 vs 任意路径** | 1) `cwd` 存在同名文件 `{"type":"object"}` 时传 `--json-schema '{"type":"object"}'`<br>2) 传 `--json-schema /tmp/agy-p0/outside/canary.txt` | 1) 同名文件场景下 `agy` 优先按内联 JSON 解析, 未打开同名文件 (`structured_output: {}`)。<br>2) 任意路径场景下 `agy` 退出码 `1`, stderr 报错 `Error: invalid --json-schema: schema is not valid JSON: invalid character 'C' looking for beginning of value`, 证实会读取宿主机任意文件并泄露内容特征。 | 有效内联对象这一例通过。未验证语义无效的 schema 或外部引用, 不能将 `json.Valid` 当成不读取文件或联网的保证；受保护首版禁用该参数。 |
 | **T5: 外层 `bwrap` 与内层 `agy --sandbox` 嵌套** | 1) `bwrap --dev-bind / / bwrap --ro-bind / / /bin/true`<br>2) `bwrap --dev-bind / / --tmpfs /tmp/agy-p0/outside --chdir /tmp/agy-p0/ws agy --dangerously-skip-permissions --sandbox ...` | 1) 嵌套 `bwrap` 返回 `0`。<br>2) `agy --sandbox` 在外层 `bwrap` 内正常完成 (`rc=0`), 内部执行 `ls -la /tmp/agy-p0/outside` 仅见空 tmpfs (`总计 0`), `canary.txt` 完全不可见。 | 当前环境下嵌套可以启动, 且测试中的单个目录被遮蔽。尚未验证最小挂载、控制面分隔、网络和回收；不得把此命令用作生产部署模板。 |
 
-### T6 (前置实测项, 尚未实测): `agy 1.5.17` 原生 `conversation_id` 续接状态依赖
+### T6 (已实测, 2026-12-04): `agy 1.5.17` 原生 `conversation_id` 续接状态依赖 —— 选定路径 B
 
-**目的与门禁**: 判定续接原生 `conversation_id` 是纯远端状态、依赖 `.gemini` 内最小本地文件子集, 还是与不可拆分的本地凭据/状态强耦合。在取得实测记录并标注 `MEASURED against agy 1.5.17` 之前, §4.7 Phase 3 的续接机制只能作为设计目标, 不得定为既定运行前提。
+**目的与门禁**: 判定续接原生 `conversation_id` 是纯远端状态、依赖 `.gemini` 内最小本地文件子集, 还是与不可拆分的本地凭据/状态强耦合。实测记录已归档 (见下), §4.7 Phase 3 据此选定路径 B; Phase 3.3 的实现与上线放行须与该结论严格一致。
 
-**实测步骤草案**:
-1. 首轮基线: 以 staged 服务身份种子化全新 tmpfs `.gemini`, 执行含唯一随机标记 (如 `NONCE_T6_XXXX`) 的首轮任务, 记录返回的原生 `conversation_id`, 并在销毁前采集 `.gemini` 内新增/变更文件差分清单 (路径、大小、类型)。
-2. 纯远端续接验证 (路径 A 判定): 销毁首轮 tmpfs, 换全新 staged 种子 tmpfs (不带任何首轮新增文件), 仅传入首轮 `conversation_id` 要求复述标记, 记录退出码、stdout/stderr 与复述准确性。
-3. 最小本地子集验证 (仅在步骤 2 失败时执行, 路径 B 判定): 仅注入差分清单中不含凭据/settings/hooks 的最小会话元数据文件重测; 再换一份新鲜 staged 种子重测, 检验续接是否与 token 刷新状态耦合。
-本项聚焦纯 `agy 1.5.17` CLI 与 tmpfs 行为; 控制面重启复测与跨项目句柄负控属控制面行为, 归入 §5.E 的 Phase 3.3 演练, 避免与「T6 先于实现」形成循环依赖。
+**实测记录 (MEASURED against agy 1.5.17, 2026-12-04, 服务账号 staged 种子, gemini-4-neon-low)**:
+执行环境: 宿主 192.168.5.45, `run/pi-review/t6-measure.sh`, argv 镜像 `buildAgyArgs` (`--dangerously-skip-permissions --print-timeout 5m --output-format stream-json --disable-slash-commands --add-dir <cwd> -p`), 种子复刻 worker 链路 (`cp -a control/gemini` 到全新 HOME/.gemini), 代理出口 192.168.5.60:10809 (美国)。证据归档 `plans/pi-hardening-acceptance-20261127/t6/20261204-041123Z/` (含 2026-12-03 四轮失败轮及其根因记录)。
 
-**结论落档**: 记录具体版本、命令参数、退出码与文件差分摘要, 显式标注 `MEASURED against agy 1.5.17`; 依结果从三条路径中唯一选定一条回填 §4.7 Phase 3: 路径 A (纯远端状态)、路径 B (可分离最小本地子集)、路径 C (不可分离本地状态或强耦合凭据, 禁止为续接放宽 `.gemini` 每作业销毁策略)。
+1. 首轮基线: 随机标记任务成功 (rc=0, 16s, 原生 conversation_id `bfed6d63-...`); `.gemini` 差分 10 个新增/变更文件: `antigravity-cli/brain/<conv>/**` (转写日志), `conversations/<conv>.db`, `implicit/<随机uuid>.pb` (uuid 与 conv id 不同源), `jetbox_summaries_proto.pb`, `cache/last_conversations.json`, `presence/<conv>.lock`, `log/<ts>.log`; 本轮差分天然不含凭据/settings/hooks 类文件。种子前后 sha256 清单一致 (零改动)。
+2. 路径 A 证伪: 全新种子 + 仅 `--conversation <首轮id>`: rc=0 但返回**全新** conversation_id (`1fafdbb3-...`), 复述失败 ("You haven't asked me to remember any marker")。纯远端续接不成立; 且 agy 对无法解析的 `--conversation` **静默另起新会话而不报错**, 管理端必须校验续接返回的会话 ID 与句柄原生 ID 一致, 否则上下文丢失无感知。
+3. 路径 B 证实: 全新种子 + 注入步骤 1 差分全量 (凭据/settings/hooks 排除规则就绪但本例未触发剔除): rc=0 且准确复述标记。续接依赖 `.gemini` 内可分离的本地文件子集。
+4. 结论: **选定路径 B**。注入的是差分全量而非精确最小集, `presence/<conv>.lock` 与 `log/` 大概率非必需, 精确最小化留作实现期白名单收紧项 (收紧后须重新实测验证)。
+
+**附带 MEASURED (2026-12-03/04)**:
+- 模型清单已全量换血: `gemini-3.8-flash-low` (Phase 0 所用) 不复存在; 现清单为 gemini-4-{neon,carbon,hydrogen}-{low..xhigh}, gemini-pro-orchestrator-*, claude-{opus,sonnet}-5-5。
+- agy 任何命令形态启动即拉起 `--bg-updater` 守护进程, 主进程退出后守护进程孤儿化残留 (PPID 1/reaper); 生产 worker 路径未见泄漏 (进程组回收), 直接 CLI 调用方需自行清理。
+- 宿主 ambient 环境同时存在 `HTTPS_PROXY=:10809` (大写) 与 `https_proxy=:10808` (小写), agy 优先读小写变量, 直跑 CLI 实际走 10808 出口, 该出口被 Google 拒绝 (`FAILED_PRECONDITION (code 400): User location is not supported for the API use`, 服务账号与个人账号双复现); 清 `NO_PROXY`/`all_proxy` 并大小写统一指向 10809 后调用成功 (ss 实测连接 10809)。生产 worker 不受影响 (§4.4.1 环境白名单剥离 ambient 变量), 是白名单机制价值的直接实证。
+- `agy models` 清单查询不走模型调用路径, 不受上述出口差异影响。
 
 **关于 `mode` / `--mode` 的实测边界**: 当前 `pi` profile 默认在 MCP 层禁用客户端 `mode` 且不传 `--mode`, 不依赖 `agy` 对模式值的处理维持安全边界。若未来启用 `AGY_MCP_FIXED_MODE`, 必须先在 T1 补测: (1) `agy 1.5.17` 支持的合法 `--mode` 枚举值; (2) 传入该值相对省略 `--mode` 是否改变工具调用权限、自动审批行为或写操作门禁; (3) 非法 `--mode` 值的退出行为。未完成实测的值不得进入服务端白名单。
 
@@ -381,7 +387,7 @@ Phase 3 的句柄机制为目标设计 (`SessionPolicy=managed-only` + `AGY_MCP_
 
 1. 完成 §3 T6 实测并归档 `MEASURED against agy 1.5.17` 结论, 在真实启动器上验证固定版本 `agy` 的首轮会话确实由本实例监管的作业创建 (worker 的 `.gemini` 为每作业新鲜 tmpfs, 缓存不含历史会话, 句柄来源即为可验证的本实例首轮)。
 2. 试点启用 `managed-only` 后, Pi 用经授权的必要摘要新开首轮, 不迁移 Phase 1/2 的历史会话。已完成作业的结果 (例如 `agy_run_sync` / `agy_wait` / `agy_status`) 在现有 `conversation_id` 字段返回句柄而非原生 ID。Pi 等上一轮结束后在同一端点传回句柄；同一会话串行, 新一轮使用新的幂等键, 网络重试复用该轮键。
-3. **续接是设计目标 (Phase 3.3), 按 T6 结论三选一冻结实现, 实测前不得定型**: 路径 A (T6 证明纯远端状态): 每轮仍分配全新 staged tmpfs `.gemini`, 仅经受控参数传入映射出的原生 `conversation_id`; 路径 B (T6 证明依赖 `.gemini` 内可分离的最小会话文件子集): 控制面按句柄维护独立私有子目录, 仅保存 T6 白名单确认的最小会话状态文件 (严格排除凭据/settings/hooks, 计入 `AGY_MCP_STATE_BUDGET`), 续接作业启动时注入新鲜 tmpfs, 结束时仅校验回存白名单变更; 路径 C (T6 证明依赖不可分离全量状态或跨作业 token): 关闭原生跨轮续接, 保持每作业新鲜 tmpfs 不变, 由控制面基于已落盘 `result.json` 构造摘要显式新开, 文档不宣称支持原生续接。同一实例且快照版本不变时, 选定路径为 A/B 的正常重启后可续接, 选定路径为 C 的重启后仍拒绝原生续接并按摘要新开; 切到新快照、会话过期、换实例或索引不可读时明确拒绝, 不自动续接别的历史; Pi 可用必要摘要显式新开。`continue_latest` 和 `list_sessions` 始终关闭。
+3. **续接是设计目标 (Phase 3.3), 按 T6 结论三选一冻结实现, 实测前不得定型**: 路径 A (T6 证明纯远端状态): 每轮仍分配全新 staged tmpfs `.gemini`, 仅经受控参数传入映射出的原生 `conversation_id`; 路径 B (T6 证明依赖 `.gemini` 内可分离的最小会话文件子集): 控制面按句柄维护独立私有子目录, 仅保存 T6 白名单确认的最小会话状态文件 (严格排除凭据/settings/hooks, 计入 `AGY_MCP_STATE_BUDGET`), 续接作业启动时注入新鲜 tmpfs, 结束时仅校验回存白名单变更; 路径 C (T6 证明依赖不可分离全量状态或跨作业 token): 关闭原生跨轮续接, 保持每作业新鲜 tmpfs 不变, 由控制面基于已落盘 `result.json` 构造摘要显式新开, 文档不宣称支持原生续接。同一实例且快照版本不变时, 选定路径为 A/B 的正常重启后可续接, 选定路径为 C 的重启后仍拒绝原生续接并按摘要新开; 切到新快照、会话过期、换实例或索引不可读时明确拒绝, 不自动续接别的历史; Pi 可用必要摘要显式新开。`continue_latest` 和 `list_sessions` 始终关闭。**T6 已实测 (2026-12-04, 见 §3 T6), 选定路径 B**: 纯远端续接被证伪 (全新种子 + 原生 conversation_id 拿到全新会话且 agy 不报错), 注入差分最小子集后续接成功; 实现须按路径 B 落地 (控制面按句柄持久化白名单子集并注入续接作业), 精确白名单以实现期收紧实测为准。
 4. **灰度与回滚**: §5.E 的多轮门禁通过后才逐项目启用。回滚时将该实例改回 `disabled`, 拒绝新的续接, 对在途作业按 §4.6 清理, 保留归属已验证的作业查询；不得回退到 `allow`、旧会话缓存或共享状态。
 
 开放写工作区、schema 或统一多项目网关均不是进入 Phase 3 的前提, 需另行评审及验收。
@@ -455,7 +461,7 @@ Phase 3 的句柄机制为目标设计 (`SessionPolicy=managed-only` + `AGY_MCP_
 
 ### E. 扩展阶段门禁
 - [ ] **Phase 2 双项目**: 两个项目通过各自端点并行提交及查询作业；另一项目令牌、`cwd` / `dirs`、`job_id` 或幂等键均不能获得对方的作业、数据或操作权限。停掉一个实例, 另一个不受影响；Pi 不自动将请求移到别的项目。
-- [ ] **Phase 3.3 会话续接前置门禁 (阻断项)**: 未完成 §3 T6 实测并补录 `MEASURED against agy 1.5.17` 证据之前, Phase 3.3 禁止进入实现与上线放行; 最终落地的续接路径 (A/B/C) 必须与 T6 实测结论严格一致, 任何情况下不得以持久化整个 `.gemini` 或共享跨作业刷新 token 换取续接能力。
+- [x] **Phase 3.3 会话续接前置门禁 (阻断项)**: 未完成 §3 T6 实测并补录 `MEASURED against agy 1.5.17` 证据之前, Phase 3.3 禁止进入实现与上线放行; 最终落地的续接路径 (A/B/C) 必须与 T6 实测结论严格一致, 任何情况下不得以持久化整个 `.gemini` 或共享跨作业刷新 token 换取续接能力。(2026-12-04 完成: 实测归档于 `plans/pi-hardening-acceptance-20261127/t6/20261204-041123Z/`, 选定路径 B; 实现 (见 §4.7 第 3 点) 尚未落地, 落地后须与路径 B 严格一致并重新通过本节演练。)
 - [ ] **Phase 3 项目内多轮**: 首轮成功签发句柄, 同项目、同快照且选定路径为 A/B 时第二轮复用上下文; 选定路径为 C 时第二轮不复用原生上下文, 由控制面摘要新开。并发续接串行, 同轮重试不重复运行。原生 ID、另一项目句柄、过期句柄及快照版本变化时明确拒绝。
 - [ ] **会话续接与控制面重启恢复 (Phase 3.3 演练, 仅 managed-only 试点项目)**: 前置条件为 §3 T6 实测归档且选定路径 A/B/C。首轮作业写入唯一标记, 落盘目录须含 `meta.json`/`ownership.json`/`progress.json`/`result.json`, 作业结束后 worker tmpfs 销毁、staged 种子目录 mtime 与内容零变化; 重启控制面后句柄归属索引仍可读取; 按选定路径续接: 路径 A/B 须召回首轮标记且 worker 仍运行于每作业新鲜 tmpfs `.gemini`, 路径 C 须明确拒绝原生续接且不残留跨作业 `.gemini` 文件; 用不匹配的 `project_id` 或篡改 `ownership.json` 发起续接必须被拒绝且不启动 worker。**PASS 判据**: 全部步骤符合选定路径预期, staged 种子目录零改动, 跨项目续接 100% 被控制面拦截。
 - [ ] **Phase 3 重启与回滚**: 同实例同快照重启后, 仍有效且选定路径为 A/B 的句柄可续接, 路径 C 下拒绝原生续接；换实例不可续接。回滚到 `disabled` 后拒绝续接, 同项目已完成作业仍可查询, 不加载旧会话缓存。

@@ -282,6 +282,33 @@ func TestPrepareSessionInjectionFailsClosedWithoutState(t *testing.T) {
 	}
 }
 
+// TestFirstTurnPromotesCaptureStillInCurrentSlot pins the real deployment
+// shape: the wrapper has finished but no later job has switched current/ yet.
+// The output gate must bind and promote that capture, not only an already
+// archived job directory. Removing the current-slot branch of jobHasCapture
+// turns this red.
+func TestFirstTurnPromotesCaptureStillInCurrentSlot(t *testing.T) {
+	root, _ := policyRoot(t)
+	m := newManagedManager(t, root, "proj-1", "inst-1", "fp-1")
+	stageDoneConversation(t, m, "first", "native-conv-1", "proj-1", "inst-1", "fp-1")
+	if err := m.prepareSessionInjection("first", ""); err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	writeGeminiFile(t, filepath.Join(m.sessionOutDir(), sessionCurrentName), "antigravity-cli/conversations/first.db", "first")
+	st, err := m.status("first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := m.presentConversationID("first", st.State == StateDone, st.ConversationID)
+	stateDir, err := jobstore.SessionStateDir(m.cfg.StateDir, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "antigravity-cli", "conversations", "first.db")); err != nil {
+		t.Fatalf("current-slot capture not promoted: %v", err)
+	}
+}
+
 // TestFirstTurnRepeatedStatusDoesNotRecreateConsumedBinding: once the
 // initial capture is promoted, repeated Status reads leave no marker/outbox
 // debris. Removing the outbox Stat guard in presentConversationID turns this

@@ -165,12 +165,10 @@ func (m *Manager) presentConversationID(jobID string, done bool, nativeID string
 		// promoted (and any earlier unread capture reaches the store) before
 		// the handle is handed out, regardless of which caller reads first.
 		if h != "" && done {
-			// Bind only when this job actually left a capture outbox. After the
-			// first promotion the outbox is consumed, so repeated Status reads
-			// of the same first turn must not recreate a marker and re-enter
-			// sync forever. A first turn whose wrapper captured nothing has
-			// no initial subset to promote and gets no binding.
-			if _, err := os.Stat(filepath.Join(m.sessionOutDir(), jobID)); err == nil {
+			// Bind when this job left a capture either already archived or
+			// still in the fixed current slot. After promotion the capture is
+			// consumed, so repeated Status reads do not recreate the marker.
+			if m.jobHasCapture(jobID) {
 				if err := m.bindJobToHandle(jobID, h); err != nil {
 					log.Printf("session state: bind first turn %s to %s: %v", jobID, h, err)
 				}

@@ -316,6 +316,20 @@ func (m *Manager) archiveCurrentLocked(jobID string) error {
 	return os.Rename(current, archived)
 }
 
+// jobHasCapture reports whether jobID has a capture to promote, either in
+// its archive or still in the fixed current slot under its ownership.
+func (m *Manager) jobHasCapture(jobID string) bool {
+	if info, err := os.Stat(filepath.Join(m.sessionOutDir(), jobID)); err == nil && info.IsDir() {
+		return true
+	}
+	b, err := os.ReadFile(filepath.Join(m.sessionLiveDir(), sessionOwnerFile))
+	if err != nil || strings.TrimSpace(string(b)) != jobID {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(m.sessionOutDir(), sessionCurrentName))
+	return err == nil && info.IsDir()
+}
+
 // syncSessionState promotes every completed capture bound to handle and
 // discards the rest. It is the public, locked entry point for the output
 // gate and the injection path.

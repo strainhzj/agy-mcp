@@ -12,7 +12,6 @@ import (
 	"log"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -910,17 +909,10 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 	sessionIn := ""
 	if m.cfg.Policy.SessionPolicy == policy.SessionPolicyManagedOnly {
 		sessionOut = sessionOutMount + "/" + sessionCurrentName
-		// The wrapper captures into this directory after agy exits; create it
-		// before spawning so a capture never depends on the worker having
-		// mkdir privileges in the outbox root.
-		if err := os.MkdirAll(filepath.Join(m.sessionOutDir(), id), 0o700); err != nil {
-			_ = m.store.Remove(id)
-			m.releaseKey(key)
-			return Job{}, fmt.Errorf("create session capture outbox: %w", err)
-		}
-		// Every managed-only job owns the fixed slots, including first turns
-		// (empty injection, capture only). The owner guard serializes slot
-		// switching with any previous worker that has not finished.
+		// The wrapper captures into the fixed current directory after agy
+		// exits; switchSessionSlotsLocked creates it before spawning. Every
+		// managed-only job owns the slots, including first turns (empty
+		// injection, capture only).
 		if err := m.prepareSessionInjection(id, req.sessionHandle); err != nil {
 			_ = m.store.Remove(id)
 			m.removeContinuationState(id)

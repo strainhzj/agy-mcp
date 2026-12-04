@@ -226,10 +226,11 @@ func (m *Manager) continuationHandleFor(jobID string) string {
 }
 
 // prepareSessionInjection stages handle's captured subset into the fixed
-// sessions-live/current slot and points sessions-out/current at this job's
-// outbox. The inner namespace binds only the two current slots, never their
-// parent directories, so a worker cannot read another job's subset or
-// capture. Switching fails closed while the previous owner is non-terminal.
+// sessions-live/current slot and resets the fixed sessions-out/current capture
+// directory. The inner namespace binds only these two slots, never their
+// parents. Switching archives the previous terminal job's capture before
+// replacing current/, so no state is lost and no symlink is needed inside
+// the worker namespace.
 func (m *Manager) prepareSessionInjection(jobID, handle string) error {
 	m.sessionsMu.Lock()
 	defer m.sessionsMu.Unlock()
@@ -269,11 +270,12 @@ func (m *Manager) switchSessionSlotsLocked(jobID string) error {
 			if _, loadErr := m.store.Load(prev); loadErr == nil {
 				// Only the supervisor's terminal sentinel proves the previous
 				// worker can no longer be reading/capturing through the slots.
-				// Status may call a dead process interrupted, but that is not
-				// proof no descendant still holds the namespace; fail closed.
 				if _, terminal := m.store.ExitCode(prev); !terminal {
 					return fmt.Errorf("session channels still owned by job %s without a terminal sentinel", prev)
 				}
+			}
+			if err := m.archiveCurrentLocked(prev); err != nil {
+				return err
 			}
 		}
 	}
@@ -290,17 +292,28 @@ func (m *Manager) switchSessionSlotsLocked(jobID string) error {
 	if err := os.MkdirAll(live, 0o700); err != nil {
 		return err
 	}
-	outLink := filepath.Join(m.sessionOutDir(), sessionCurrentName)
-	if err := os.Remove(outLink); err != nil && !os.IsNotExist(err) {
+	outCurrent := filepath.Join(m.sessionOutDir(), sessionCurrentName)
+	if err := os.RemoveAll(outCurrent); err != nil {
 		return err
 	}
-	// The symlink target is the OUTER namespace spelling (/state/...), not
-	// the host path: bwrap follows it after constructing that namespace.
-	target := filepath.ToSlash(filepath.Join("/state", sessionOutDirName, jobID))
-	if err := linkSessionOutSlot(outLink, target); err != nil {
+	if err := os.MkdirAll(outCurrent, 0o700); err != nil {
 		return err
 	}
 	return os.WriteFile(ownerPath, []byte(jobID), 0o600)
+}
+
+// archiveCurrentLocked moves the fixed capture directory to its job-keyed
+// archive. Callers hold sessionsMu and must have proved the job terminal.
+func (m *Manager) archiveCurrentLocked(jobID string) error {
+	current := filepath.Join(m.sessionOutDir(), sessionCurrentName)
+	archived := filepath.Join(m.sessionOutDir(), jobID)
+	if _, err := os.Lstat(current); os.IsNotExist(err) {
+		return nil
+	}
+	if err := os.RemoveAll(archived); err != nil {
+		return err
+	}
+	return os.Rename(current, archived)
 }
 
 // syncSessionState promotes every completed capture bound to handle and
@@ -351,6 +364,14 @@ func (m *Manager) syncSessionStateLocked(handle string) {
 // next turn's prompt can paper over. Every branch clears the outbox: a
 // capture is consumed exactly once.
 func (m *Manager) processOutbox(jobID, handle string, rec jobstore.SessionRecord) {
+	// A capture may still be in the fixed slot when the final Status is the
+	// first reader after completion. Archive it under its job id before the
+	// next creation can switch the slot.
+	if b, err := os.ReadFile(filepath.Join(m.sessionLiveDir(), sessionOwnerFile)); err == nil && strings.TrimSpace(string(b)) == jobID {
+		if err := m.archiveCurrentLocked(jobID); err != nil {
+			log.Printf("session state: archive current capture for %s: %v", jobID, err)
+		}
+	}
 	outbox := filepath.Join(m.sessionOutDir(), jobID)
 	st, err := m.status(jobID)
 	switch {

@@ -9,7 +9,6 @@ package manager
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
 
@@ -247,9 +246,6 @@ func TestConcludeContinuationGuardsTheReturnedID(t *testing.T) {
 // handle's stored subset (whitelist-filtered) into sessions-live/current.
 // Removing the staging in prepareSessionInjection turns this red.
 func TestPrepareSessionInjectionStagesSubset(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("session channels require the POSIX protected launcher")
-	}
 	root, _ := policyRoot(t)
 	m := newManagedManager(t, root, "proj-1", "inst-1", "fp-1")
 	const handle = "ah44444444444444444444444444444444"
@@ -313,9 +309,6 @@ func TestFirstTurnRepeatedStatusDoesNotRecreateConsumedBinding(t *testing.T) {
 // deletes the current symlink. Removing the owner check or the current skip
 // turns this red.
 func TestSessionSlotOwnerAndOrphanSweep(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("session channels require the POSIX protected launcher")
-	}
 	root, _ := policyRoot(t)
 	m := newManagedManager(t, root, "proj-1", "inst-1", "fp-1")
 	if _, err := m.store.Create(jobstore.Meta{ID: "owner-1", PID: os.Getpid(), StartedAt: time.Now(), BootID: readBootID()}); err != nil {

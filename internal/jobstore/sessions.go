@@ -152,9 +152,12 @@ func SessionStateDir(stateDir, handle string) (string, error) {
 	return filepath.Join(SessionsDir(stateDir), handle, SessionStateDirName), nil
 }
 
-// RemoveSessionState deletes one handle's captured-state directory. A missing
-// directory removes nothing and reports no error (removal is best effort in
-// GC and in the silent-fork invalidation path).
+// RemoveSessionState deletes one handle's captured-state directory and then
+// removes the per-handle parent if it is empty. A missing directory removes
+// nothing and reports no error (removal is best effort in GC and in the
+// silent-fork invalidation path). Callers remove the handle record first, so
+// an empty parent is dead state and must not accumulate under rotating
+// handles.
 func RemoveSessionState(stateDir, handle string) error {
 	dir, err := SessionStateDir(stateDir, handle)
 	if err != nil {
@@ -163,9 +166,19 @@ func RemoveSessionState(stateDir, handle string) error {
 	if err := os.RemoveAll(dir); err != nil {
 		return err
 	}
-	// Leave the now-empty sessions/<handle>/ parent behind: it holds nothing
-	// sensitive and removing it races nothing, but keeping the layout regular
-	// (one directory per handle that ever held state) reads better on disk.
+	// Remove only an empty parent: unexpected files are left for the operator
+	// rather than deleted blindly.
+	parent := filepath.Dir(dir)
+	entries, err := os.ReadDir(parent)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		return os.Remove(parent)
+	}
 	return nil
 }
 

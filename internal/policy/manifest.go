@@ -161,10 +161,11 @@ func LoadProjectManifest(path string) (ProjectManifest, error) {
 }
 
 // decodeStrictObject decodes a JSON object into its raw fields, rejecting
-// unknown fields and duplicate keys. encoding/json alone cannot do either: it
-// silently drops unknown fields and keeps the last of a duplicated key, so a
-// manifest with a typo'd field name or a redefined field would load as if it
-// were the intended one.
+// duplicate keys. Unknown-field rejection needs the schema and lives in
+// LoadProjectManifest; encoding/json alone can do neither: it silently
+// drops unknown fields and keeps the last of a duplicated key, so a
+// manifest with a typo'd field name or a redefined field would load as if
+// it were the intended one.
 func decodeStrictObject(data []byte) (map[string]json.RawMessage, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	tok, err := dec.Token()

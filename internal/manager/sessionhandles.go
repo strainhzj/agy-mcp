@@ -144,11 +144,12 @@ func (m *Manager) presentConversationID(jobID string, done bool, nativeID string
 	case p.SessionsAllowed():
 		return nativeID
 	case p.SessionPolicy == policy.SessionPolicyManagedOnly:
-		if nativeID == "" {
-			return ""
-		}
 		if continuation {
-			// A continuation never mints: the marker binds the job to the
+			// A running continuation reports its handle from the marker
+			// alone, before agy has named any conversation; only a done job
+			// concludes against the observed id, and an empty observed id
+			// stays withheld instead of masquerading as a fork. A
+			// continuation never mints: the marker binds the job to the
 			// handle it continues, and the output gate validates the id agy
 			// reported against that handle before the handle is returned
 			// (path B's consistency guard: T6 measured that agy silently
@@ -159,6 +160,9 @@ func (m *Manager) presentConversationID(jobID string, done bool, nativeID string
 				if !done {
 					return h
 				}
+				if nativeID == "" {
+					return ""
+				}
 				return m.concludeContinuation(jobID, h, nativeID)
 			}
 			// The marker is consumed (the gate already concluded this job)
@@ -167,6 +171,12 @@ func (m *Manager) presentConversationID(jobID string, done bool, nativeID string
 			// is the session's own handle; a missing record is a rejected
 			// fork or an expired session, and the id stays withheld.
 			return m.handleForNative(nativeID, jobID, false)
+		}
+		if nativeID == "" {
+			// A first turn without an observed conversation id has nothing to
+			// mint from; the id (or its handle) arrives on a later Status
+			// read once the stream names the conversation.
+			return ""
 		}
 		h := m.handleForNative(nativeID, jobID, done)
 		// A completed first turn's capture is its handle's initial subset:

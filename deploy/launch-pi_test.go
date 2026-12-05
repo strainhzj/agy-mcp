@@ -42,7 +42,8 @@ func TestLauncherSessionCapturePreservesWhitelistRoot(t *testing.T) {
 	// only the unset-then-exec (no outbox) and stash-then-unset (with outbox)
 	// shapes are allowed to reach agy.
 	if strings.Contains(s, `exec /agy/agy "$@"; fi; /agy/agy "$@"`) ||
-		strings.Contains(s, "\n  /agy/agy \"$@\"") {
+		strings.Contains(s, "\n  /agy/agy \"$@\"") ||
+		strings.Contains(s, "printf '  /agy/agy") {
 		t.Error("launch-pi.sh execs agy with the control-plane AGY_* variables still in the environment")
 	}
 }

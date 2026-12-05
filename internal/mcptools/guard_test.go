@@ -211,3 +211,25 @@ func TestGuardConcurrentRegistrationsDoNotLeak(t *testing.T) {
 		t.Fatal("every concurrent session refused; the cap is not being released")
 	}
 }
+
+// TestSessionRecorderCapturesIDOnBareWrite and friends pin the recorder's
+// transparency: a handler that sets the header and writes the body without
+// an explicit WriteHeader still registers the session, and Flush/Unwrap keep
+// SSE streaming and http.ResponseController working through the wrapper.
+// Removing the Write capture (leaving only WriteHeader) turns the first
+// assertion red.
+func TestSessionRecorderCapturesIDOnBareWrite(t *testing.T) {
+	const id = "SID123"
+	rec := &sessionRecorder{ResponseWriter: httptest.NewRecorder()}
+	rec.Header().Set(mcpSessionHeader, id)
+	if _, err := rec.Write([]byte("hello")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if rec.sessionID != id {
+		t.Fatalf("sessionID = %q, want %q captured on bare Write", rec.sessionID, id)
+	}
+	rec.Flush() // must not panic on a non-flusher recorder target
+	if rec.Unwrap() == nil {
+		t.Fatal("Unwrap lost the underlying response writer")
+	}
+}

@@ -136,6 +136,12 @@ case "$PI_SESSION_POLICY" in
     disabled|managed-only) ;;
     *) die "PI_SESSION_POLICY must be disabled or managed-only" ;;
 esac
+# managed-only serializes every job through one session slot; the server
+# refuses a higher AGY_MCP_MAX_CONCURRENCY anyway, so failing here names the
+# conflict where the operator is looking.
+if [ "$PI_SESSION_POLICY" = managed-only ] && [ "$PI_MAX_CONCURRENCY" != "1" ]; then
+    die "PI_SESSION_POLICY=managed-only serializes every job through one session slot; set PI_MAX_CONCURRENCY=1"
+fi
 if [ -n "$PI_CGROUP" ]; then
     case "$PI_CGROUP" in /*) ;; *) die "PI_CGROUP must be an absolute path" ;; esac
     [ -d "$PI_CGROUP" ] || die "PI_CGROUP $PI_CGROUP does not exist; run the root-side setup (deploy/setup-pi-local-root.sh) first"

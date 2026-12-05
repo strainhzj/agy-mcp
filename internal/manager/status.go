@@ -319,9 +319,10 @@ func (m *Manager) status(id string) (Status, error) {
 	// opposite direction (the hardening plan's Phase 1 restart rule): the
 	// supervisor's death is an interruption the caller must be able to see, so
 	// the same partial text is kept but the job is reported failed/interrupted,
-	// never as a success. The relabel touches only the partial branch (Partial
-	// is set nowhere else in recoverInterrupted), leaving complete
-	// payload-backed results untouched.
+	// never as a success. The relabel touches only the reason-less partial
+	// branch: a partial answer that already carries its own failure reason
+	// keeps it (the guard below), and complete payload-backed results are
+	// untouched. Partial is set nowhere else in recoverInterrupted.
 	if m.cfg.Policy.Protected() && recovered.Partial && recovered.FailureReason == "" {
 		// A partial answer that already carries its own failure reason
 		// (quota exhausted, credits wall) failed on its own before the

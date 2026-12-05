@@ -623,6 +623,18 @@ func (m *Manager) checkPolicy() CheckResult {
 	// in this report the code cannot verify, so it is stated as what it is: a
 	// boundary this check does not provide.
 	say("note: parameter checks and --sandbox are not a filesystem boundary; agy's built-in tools and workspace hooks reach outside cwd (MEASURED against agy 1.5.17), so isolation is the deployment's OS layer, verified there, not here")
+	// The manifest lives in the deployment pipeline, not in
+	// ValidateAndNormalize: a hand-built policy can carry the profile without
+	// it, and doctor must name that instead of passing it silently (a
+	// protected server without a manifest refuses to start in
+	// config.Resolve, so this state is only observable here). It runs last
+	// and only while the verdict is still a pass, so the specific refusals
+	// above keep their explanations.
+	if verdict == CheckPass && recheck.Restricted() &&
+		recheck.Profile == policy.ProfilePi && recheck.ProjectManifestPath == "" {
+		verdict = CheckFail
+		say("%s is required under the protected profile", config.EnvProjectManifest)
+	}
 	return CheckResult{checkPolicyName, verdict, strings.TrimPrefix(b.String(), "\n")}
 }
 

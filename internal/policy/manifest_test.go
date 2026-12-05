@@ -27,7 +27,22 @@ func writeManifestBody(t *testing.T, body string) string {
 	return path
 }
 
-func validManifestBody() string {
+// validManifestBody returns the canonical launcher output with the snapshot
+// root pointed at a fresh absolute temp dir. The dir is marshaled through
+// json and ToSlash'd because the root is an OS path: on Windows it carries
+// backslashes that are invalid JSON escapes, and IsAbs needs the drive.
+func validManifestBody(t *testing.T) string {
+	t.Helper()
+	root, err := json.Marshal(filepath.ToSlash(t.TempDir()))
+	if err != nil {
+		t.Fatalf("marshal snapshot root: %v", err)
+	}
+	return strings.Replace(validManifestBodyTemplate(), `"/srv/snapshots/proj-1"`, string(root), 1)
+}
+
+// validManifestBodyTemplate is the canonical body with the POSIX placeholder
+// root; see validManifestBody for the platform-correct variant.
+func validManifestBodyTemplate() string {
 	return `{"schema_version":1,` +
 		`"project_id":"proj-1",` +
 		`"snapshot_root":"/srv/snapshots/proj-1",` +
@@ -43,7 +58,7 @@ func validManifestBody() string {
 // notice). Removing the unknown-field loop in LoadProjectManifest turns this
 // red.
 func TestLoadProjectManifestRejectsUnknownField(t *testing.T) {
-	body := strings.Replace(validManifestBody(),
+	body := strings.Replace(validManifestBody(t),
 		`"read_only":true`, `"read_only":true,"snapshot_root_override":"/tmp/evil"`, 1)
 	_, err := LoadProjectManifest(writeManifestBody(t, body))
 	if err == nil || !strings.Contains(err.Error(), "unknown field") {
@@ -58,7 +73,7 @@ func TestLoadProjectManifestRejectsUnknownField(t *testing.T) {
 // TestLoadProjectManifestAcceptsExactSchema is the control: the canonical
 // launcher output loads without error.
 func TestLoadProjectManifestAcceptsExactSchema(t *testing.T) {
-	if _, err := LoadProjectManifest(writeManifestBody(t, validManifestBody())); err != nil {
+	if _, err := LoadProjectManifest(writeManifestBody(t, validManifestBody(t))); err != nil {
 		t.Fatalf("valid manifest refused: %v", err)
 	}
 }
@@ -67,7 +82,7 @@ func TestLoadProjectManifestAcceptsExactSchema(t *testing.T) {
 // decodeStrictObject: last-key-wins would let a redefined field hide the
 // operator's real value.
 func TestLoadProjectManifestRejectsDuplicateField(t *testing.T) {
-	body := strings.Replace(validManifestBody(),
+	body := strings.Replace(validManifestBody(t),
 		`"worker_mount":"/workspace"`, `"worker_mount":"/workspace","worker_mount":"/other"`, 1)
 	_, err := LoadProjectManifest(writeManifestBody(t, body))
 	if err == nil || !strings.Contains(err.Error(), "duplicate field") {

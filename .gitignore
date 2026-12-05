@@ -30,3 +30,7 @@ go.work.sum
 
 # Local deployment runtime state (never committed)
 /run/
+
+# Local session and environment files (never deploy/push these)
+.env
+.pi/

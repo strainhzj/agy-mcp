@@ -268,18 +268,20 @@ func (m *Manager) switchSessionSlotsLocked(jobID string) error {
 		prev := strings.TrimSpace(string(b))
 		if prev != "" && prev != jobID {
 			if prevMeta, loadErr := m.store.Load(prev); loadErr == nil {
-				// Only a terminal sentinel or a dead worker process proves the
-				// previous job can no longer be reading or capturing through
-				// the slots. The sentinel is the normal path; a worker that
-				// died without one was interrupted (host reboot, service
-				// restart, kill) and the recovery pass records that
-				// separately, so reclaiming the slots here is safe and
-				// required: refusing would lock every later job out of the
-				// session until JobTTL reaped the dead job.
-				if !m.processAlive(prevMeta) {
+				// The terminal sentinel is the normal release path; a live
+				// owner without one still holds the slots. A dead owner
+				// without one was interrupted (host reboot, service restart,
+				// kill) and the recovery pass records that separately, so
+				// reclaiming the slots here is safe and required: refusing
+				// would lock every later job out of the session until JobTTL
+				// reaped the dead job. The sentinel is checked first so the
+				// normal path never pays for a liveness probe (or trips its
+				// log line on every switch).
+				if _, terminal := m.store.ExitCode(prev); !terminal {
+					if m.processAlive(prevMeta) {
+						return fmt.Errorf("session channels still owned by job %s without a terminal sentinel", prev)
+					}
 					log.Printf("session state: previous owner %s is gone without a sentinel; reclaiming the session slots", prev)
-				} else if _, terminal := m.store.ExitCode(prev); !terminal {
-					return fmt.Errorf("session channels still owned by job %s without a terminal sentinel", prev)
 				}
 			}
 			if err := m.archiveCurrentLocked(prev); err != nil {

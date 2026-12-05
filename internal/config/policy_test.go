@@ -827,3 +827,33 @@ func TestResolvePiProfileStateDirPermTooWide(t *testing.T) {
 		t.Fatalf("want a state-dir privacy refusal, got %v", err)
 	}
 }
+
+// TestResolveDefaultProfileWaitCapFallsBackSilently pins the upstream
+// contract the pi profile must not break: on the default profile an illegal
+// AGY_MCP_SYNC_WAIT_CAP still falls back to the built-in ceiling instead of
+// failing the start (the strict resolution runs only under the profile).
+// Removing the p.Protected() branch around resolveSyncWaitCapStrict in
+// resolvePolicy turns this red.
+func TestResolveDefaultProfileWaitCapFallsBackSilently(t *testing.T) {
+	env := map[string]string{EnvSyncWaitCap: "soon"}
+	c, err := resolveFor(t, env)
+	if err != nil {
+		t.Fatalf("default-profile resolve with illegal cap: %v", err)
+	}
+	if c.SyncWaitCap != DefaultSyncWaitCap || c.SyncWaitCapSet {
+		t.Fatalf("cap %s set=%v, want the silent %s fallback", c.SyncWaitCap, c.SyncWaitCapSet, DefaultSyncWaitCap)
+	}
+}
+
+// TestParseByteSizeRefusesNaNAndInf pins the float hygiene: NaN and the
+// infinities parse as floats but must not become the disk budget (int64
+// conversion of them is platform-defined and every useful value lands on
+// "budget disabled"). Removing the math.IsNaN/IsInf guards in parseByteSize
+// turns this red.
+func TestParseByteSizeRefusesNaNAndInf(t *testing.T) {
+	for _, bad := range []string{"NaN", "inf", "+Inf", "2NaN", "infb"} {
+		if _, err := parseByteSize(EnvStateBudget, bad); err == nil {
+			t.Fatalf("parseByteSize(%q) accepted, want a refusal", bad)
+		}
+	}
+}

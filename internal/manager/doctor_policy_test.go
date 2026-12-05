@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -168,6 +169,61 @@ func TestCheckPolicyProtectedCleanStorePasses(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// The manifest is written for real: doctor refuses a protected policy
+	// whose manifest path is empty (config.Resolve refuses it at startup,
+	// and doctor names it rather than passing the state silently).
+	manifest := filepath.Join(root, "project-manifest.json")
+	rootJSON, err := json.Marshal(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"schema_version":1,"project_id":"proj-1","snapshot_root":` + string(rootJSON) +
+		`,"snapshot_fingerprint":"sha256:` + strings.Repeat("a", 64) + `","worker_mount":"/workspace","read_only":true}`
+	if err := os.WriteFile(manifest, []byte(body), 0o440); err != nil {
+		t.Fatal(err)
+	}
+	m := New(config.Config{
+		StateDir: state,
+		Policy: policy.Policy{
+			Profile:             policy.ProfilePi,
+			AllowedRoots:        []string{"/workspace"},
+			WorkerMount:         "/workspace",
+			SnapshotRoot:        root,
+			ProjectManifestPath: manifest,
+			SessionPolicy:       policy.SessionPolicyDisabled,
+			AllowedHosts:        []string{"127.0.0.8:8765"},
+			Mode:                policy.ModePolicy{DisableClientMode: true},
+		},
+		ProjectID:           "proj-1",
+		InstanceID:          "inst-1",
+		SnapshotFingerprint: "fp-1",
+	})
+	got := m.checkPolicy()
+	if got.Status != CheckPass {
+		t.Fatalf("status = %v (%s), want PASS", got.Status, got.Detail)
+	}
+	if !strings.Contains(got.Detail, "deployment record") || !strings.Contains(got.Detail, "fp-1") {
+		t.Fatalf("detail = %q, want it to report the deployment record and fingerprint", got.Detail)
+	}
+}
+
+// TestCheckPolicyProtectedFailsWithoutManifestPath pins the doctor half of
+// the manifest gate: config.Resolve refuses an empty manifest path at
+// startup, and doctor must name the same refusal instead of passing a
+// hand-built protected policy silently. Removing the explicit
+// ProjectManifestPath check in checkPolicy turns this red (the
+// CleanStorePasses twin above is its control).
+func TestCheckPolicyProtectedFailsWithoutManifestPath(t *testing.T) {
+	root := canonicalTempDir(t)
+	state := canonicalTempDir(t)
+	if err := jobstore.WriteInstanceRecord(state, jobstore.InstanceRecord{
+		Contract:            jobstore.InstanceContract,
+		ProjectID:           "proj-1",
+		InstanceID:          "inst-1",
+		SnapshotFingerprint: "fp-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	m := New(config.Config{
 		StateDir: state,
 		Policy: policy.Policy{
@@ -184,11 +240,8 @@ func TestCheckPolicyProtectedCleanStorePasses(t *testing.T) {
 		SnapshotFingerprint: "fp-1",
 	})
 	got := m.checkPolicy()
-	if got.Status != CheckPass {
-		t.Fatalf("status = %v (%s), want PASS", got.Status, got.Detail)
-	}
-	if !strings.Contains(got.Detail, "deployment record") || !strings.Contains(got.Detail, "fp-1") {
-		t.Fatalf("detail = %q, want it to report the deployment record and fingerprint", got.Detail)
+	if got.Status != CheckFail || !strings.Contains(got.Detail, "AGY_MCP_PROJECT_MANIFEST") {
+		t.Fatalf("status = %v (%s), want a manifest-path refusal", got.Status, got.Detail)
 	}
 }
 

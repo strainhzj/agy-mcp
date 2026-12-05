@@ -497,7 +497,7 @@ func parseByteSize(name, raw string) (int64, error) {
 			break
 		}
 		f, perr := strconv.ParseFloat(num, 64)
-		if perr != nil {
+		if perr != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 			break
 		}
 		n := int64(f * float64(u.mult))
@@ -507,8 +507,10 @@ func parseByteSize(name, raw string) (int64, error) {
 		return n, nil
 	}
 	// No usable suffix: a bare integer counts as bytes, and anything else is
-	// the grammar error.
-	if f, perr := strconv.ParseFloat(s, 64); perr == nil {
+	// the grammar error. NaN and the infinities parse as floats but must not
+	// become the budget: int64 conversion is platform-defined for them and
+	// every useful value lands on "budget disabled".
+	if f, perr := strconv.ParseFloat(s, 64); perr == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 		if f <= 0 {
 			return 0, fmt.Errorf("%s %q: want a positive byte count (for example 512MiB or 2GiB) or unset", name, raw)
 		}

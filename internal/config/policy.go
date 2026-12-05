@@ -7,8 +7,10 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -56,6 +58,9 @@ const (
 	EnvInstanceID = "AGY_MCP_INSTANCE_ID"
 	// EnvProjectID is the deployment-assigned project this instance serves.
 	EnvProjectID = "AGY_MCP_PROJECT_ID"
+	// EnvSnapshotFingerprint is the optional deployment-side assertion of the
+	// manifest's snapshot fingerprint; it cross-checks, never substitutes.
+	EnvSnapshotFingerprint = "AGY_MCP_SNAPSHOT_FINGERPRINT"
 	// EnvSyncWaitCap overrides the inline-wait ceiling for agy_run_sync and
 	// agy_wait. It lives here (not with its reader in mcptools) so the doctor
 	// can report how it resolved without an import cycle.
@@ -300,8 +305,17 @@ func resolvePolicy(c *Config) error {
 	if c.StateBudgetBytes, err = resolveStateBudget(p); err != nil {
 		return err
 	}
-	if c.SyncWaitCap, c.SyncWaitCapSet, err = resolveSyncWaitCapStrict(); err != nil {
-		return err
+	// Upstream keeps the silent fallback to the built-in ceiling; the strict
+	// fail-closed resolution is part of the pi profile's explicit
+	// client-timeout budget (docs §4.2). SyncWaitCapSet stays false on the
+	// lenient path: nothing downstream may treat the fallback as operator
+	// input.
+	if p.Protected() {
+		if c.SyncWaitCap, c.SyncWaitCapSet, err = resolveSyncWaitCapStrict(); err != nil {
+			return err
+		}
+	} else {
+		c.SyncWaitCap = ResolveSyncWaitCap(os.Getenv)
 	}
 
 	if p.Protected() {
@@ -551,6 +565,9 @@ func lookupPositiveFloat(name string) (f float64, set bool, err error) {
 	if f <= 0 {
 		return 0, true, fmt.Errorf("%s %q: want a positive number or unset", name, raw)
 	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, true, fmt.Errorf("%s %q: want a finite positive number or unset", name, raw)
+	}
 	return f, true, nil
 }
 
@@ -607,8 +624,8 @@ func loadProjectManifest(c *Config) error {
 	if c.ProjectID != "" && c.ProjectID != m.ProjectID {
 		return fmt.Errorf("%s=%q does not match the project manifest's project_id %q", EnvProjectID, c.ProjectID, m.ProjectID)
 	}
-	if asserted := os.Getenv("AGY_MCP_SNAPSHOT_FINGERPRINT"); asserted != "" && asserted != m.SnapshotFingerprint {
-		return fmt.Errorf("%s=%q does not match the project manifest's snapshot_fingerprint %q", "AGY_MCP_SNAPSHOT_FINGERPRINT", asserted, m.SnapshotFingerprint)
+	if asserted := os.Getenv(EnvSnapshotFingerprint); asserted != "" && asserted != m.SnapshotFingerprint {
+		return fmt.Errorf("%s=%q does not match the project manifest's snapshot_fingerprint %q", EnvSnapshotFingerprint, asserted, m.SnapshotFingerprint)
 	}
 	p.ProjectManifestPath = path
 	p.ProjectID = m.ProjectID
@@ -753,6 +770,28 @@ func applyProfileRequirements(c *Config) error {
 	if _, set := os.LookupEnv(EnvStateDir); !set || os.Getenv(EnvStateDir) == "" {
 		return fmt.Errorf("%s is required under profile %s: give this instance its own job-state directory, never the default or a shared one", EnvStateDir, policy.ProfilePi)
 	}
+	// The state directory is instance-private state: job ownership, session
+	// handles and captured output all live here, so a group- or world-bit
+	// would let another local account read or tamper with them. The launcher
+	// creates the directory 0700; refuse a wider one instead of serving from
+	// it, and create a missing one 0700 so the invariant holds before the
+	// first job. POSIX-only for the same reason as the manifest permission
+	// check (internal/policy): Windows derives the mode from the read-only
+	// bit alone, so the check cannot say anything meaningful there.
+	if info, err := os.Stat(c.StateDir); err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("%s %q is not a directory", EnvStateDir, c.StateDir)
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+			return fmt.Errorf("%s %q is group- or world-accessible (%s); keep the instance state directory private (0700)", EnvStateDir, c.StateDir, info.Mode().Perm())
+		}
+	} else if os.IsNotExist(err) {
+		if err := os.MkdirAll(c.StateDir, 0o700); err != nil {
+			return fmt.Errorf("create %s %q: %w", EnvStateDir, c.StateDir, err)
+		}
+	} else {
+		return fmt.Errorf("stat %s %q: %w", EnvStateDir, c.StateDir, err)
+	}
 	if c.InstanceID == "" {
 		return fmt.Errorf("%s is required under profile %s: the deployment launcher must assign the instance identity", EnvInstanceID, policy.ProfilePi)
 	}
@@ -776,6 +815,15 @@ func finishPolicy(c *Config) error {
 			return fmt.Errorf("%s %q: want a positive integer", EnvMaxConcurrency, raw)
 		}
 		c.MaxConcurrency = n
+	}
+	// managed-only serializes every job through one session slot (the fixed
+	// sessions-live/sessions-out pair is what makes injection and capture
+	// safe), so a higher concurrency would either fail at slot switching or
+	// silently serialize while promising parallelism. Refuse the combination
+	// instead of delivering less than the configuration advertises.
+	if c.Policy.SessionPolicy == policy.SessionPolicyManagedOnly && c.MaxConcurrency > 1 {
+		return fmt.Errorf("%s=%d conflicts with %s=%s: managed-only runs every job through one session slot, so set %s=1",
+			EnvMaxConcurrency, c.MaxConcurrency, EnvSessionPolicy, policy.SessionPolicyManagedOnly, EnvMaxConcurrency)
 	}
 	if c.Policy.MaxTimeout > 0 && c.Policy.MaxTimeout < c.DefaultTimeout {
 		c.DefaultTimeout = c.Policy.MaxTimeout

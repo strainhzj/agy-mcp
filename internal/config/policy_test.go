@@ -116,6 +116,12 @@ func dir(t *testing.T) string {
 	if err != nil {
 		t.Fatalf("abs tempdir: %v", err)
 	}
+	// The instance directories the profile gates on are private by contract
+	// (state dir 0700; see applyProfileRequirements), so the fixture matches
+	// the deployment shape instead of whatever the shared scratch tree does.
+	if err := os.Chmod(abs, 0o700); err != nil {
+		t.Fatalf("chmod tempdir: %v", err)
+	}
 	return abs
 }
 
@@ -340,6 +346,9 @@ func TestResolvePiProfileExplicitManagedOnlyAccepted(t *testing.T) {
 	// what a Phase 3 rollout sets); allow stays refused.
 	env := piEnv(t)
 	env[EnvSessionPolicy] = string(policy.SessionPolicyManagedOnly)
+	// managed-only runs every job through one session slot, so the profile
+	// refuses concurrency above 1 (see finishPolicy); the fixture matches.
+	env[EnvMaxConcurrency] = "1"
 	c, err := resolveFor(t, env)
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
@@ -686,6 +695,8 @@ func TestResolveManagedOnlySessionTTL(t *testing.T) {
 	profileEnv := func(extra map[string]string) map[string]string {
 		set := piEnv(t)
 		set[EnvSessionPolicy] = string(policy.SessionPolicyManagedOnly)
+		// One session slot under managed-only; see finishPolicy.
+		set[EnvMaxConcurrency] = "1"
 		maps.Copy(set, extra)
 		return set
 	}
@@ -779,5 +790,40 @@ func TestParseByteSize(t *testing.T) {
 		if _, err := parseByteSize(EnvStateBudget, raw); err == nil {
 			t.Fatalf("parseByteSize(%q) unexpectedly succeeded", raw)
 		}
+	}
+}
+
+// TestResolveManagedOnlyRefusesConcurrencyAboveOne pins the slot contract:
+// managed-only serializes every job through the fixed session slot pair, so
+// a concurrency above 1 is a configuration conflict, not a silent promise of
+// parallelism the slot switching cannot keep. Removing the concurrency check
+// in finishPolicy turns this red.
+func TestResolveManagedOnlyRefusesConcurrencyAboveOne(t *testing.T) {
+	env := piEnv(t)
+	env[EnvSessionPolicy] = string(policy.SessionPolicyManagedOnly)
+	env[EnvMaxConcurrency] = "2"
+	_, err := resolveFor(t, env)
+	if err == nil || !strings.Contains(err.Error(), "one session slot") {
+		t.Fatalf("want a one-session-slot conflict, got %v", err)
+	}
+}
+
+// TestResolvePiProfileStateDirPermTooWide pins the instance-privacy gate: the
+// state directory holds ownership records, session handles and captured
+// output, so a group- or world-accessible directory refuses the start.
+// Removing the permission check in applyProfileRequirements turns this red
+// (POSIX only: Windows cannot express the bits).
+func TestResolvePiProfileStateDirPermTooWide(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows derives the mode from the read-only bit alone")
+	}
+	env := piEnv(t)
+	state := env[EnvStateDir]
+	if err := os.Chmod(state, 0o754); err != nil {
+		t.Fatalf("chmod state dir: %v", err)
+	}
+	_, err := resolveFor(t, env)
+	if err == nil || !strings.Contains(err.Error(), "keep the instance state directory private") {
+		t.Fatalf("want a state-dir privacy refusal, got %v", err)
 	}
 }

@@ -58,6 +58,19 @@ func (m *Manager) ListAgents(ctx context.Context, cwd string) ([]string, error) 
 		if err != nil {
 			return nil, err
 		}
+		// The listing probe execs with the control plane's own view: under
+		// the protected profile the checked path is the worker view
+		// (/workspace/...), which this process cannot stat, so map it back
+		// onto the host snapshot path it names before normalizing. Without
+		// the mapping every list_agents call under the profile died with a
+		// wrapped ENOENT.
+		if p.Protected() {
+			host, err := p.HostPathForWorkerView(checked)
+			if err != nil {
+				return nil, err
+			}
+			checked = host
+		}
 		cwd = checked
 	}
 	n, err := normalizeCwd(cwd)

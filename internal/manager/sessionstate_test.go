@@ -8,13 +8,27 @@ package manager
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/tphakala/agy-mcp/v2/internal/jobstore"
 	"github.com/tphakala/agy-mcp/v2/internal/streamjson"
 )
+
+// liveTicks returns the caller's own start-time ticks, so a test fixture can
+// stage a job whose liveness triple (boot id, pid, starttime) names this very
+// process: alive for as long as the test runs.
+func liveTicks(t *testing.T) uint64 {
+	t.Helper()
+	ticks, ok := readStartTimeTicks(os.Getpid())
+	if !ok {
+		t.Fatalf("read start-time ticks for pid %d", os.Getpid())
+	}
+	return ticks
+}
 
 // writeGeminiFile creates one file under a fake worker .gemini root.
 func writeGeminiFile(t *testing.T, root, rel, content string) {
@@ -299,7 +313,7 @@ func TestFirstTurnPromotesCaptureStillInCurrentSlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := m.presentConversationID("first", st.State == StateDone, st.ConversationID)
+	h := m.presentConversationID("first", st.State == StateDone, st.ConversationID, false)
 	stateDir, err := jobstore.SessionStateDir(m.cfg.StateDir, h)
 	if err != nil {
 		t.Fatal(err)
@@ -332,20 +346,19 @@ func TestFirstTurnRepeatedStatusDoesNotRecreateConsumedBinding(t *testing.T) {
 }
 
 // TestSessionSlotOwnerAndOrphanSweep: switching the fixed slots refuses
-// while the previous owner is non-terminal, and the orphan sweep never
-// deletes the current symlink. Removing the owner check or the current skip
-// turns this red.
+// while the previous owner is alive and non-terminal, and the orphan sweep
+// never deletes the fixed slot. Removing the owner check turns this red.
 func TestSessionSlotOwnerAndOrphanSweep(t *testing.T) {
 	root, _ := policyRoot(t)
 	m := newManagedManager(t, root, "proj-1", "inst-1", "fp-1")
-	if _, err := m.store.Create(jobstore.Meta{ID: "owner-1", PID: os.Getpid(), StartedAt: time.Now(), BootID: readBootID()}); err != nil {
+	if _, err := m.store.Create(jobstore.Meta{ID: "owner-1", PID: os.Getpid(), StartTimeTicks: liveTicks(t), StartedAt: time.Now(), BootID: readBootID()}); err != nil {
 		t.Fatalf("create running owner: %v", err)
 	}
 	if err := m.prepareSessionInjection("owner-1", ""); err != nil {
 		t.Fatalf("prepare first: %v", err)
 	}
 	if err := m.prepareSessionInjection("owner-2", ""); err == nil {
-		t.Fatal("slot switched while previous job had no terminal record, want refusal")
+		t.Fatal("slot switched while a live previous job had no terminal record, want refusal")
 	}
 	stageDoneConversation(t, m, "owner-1", "native-conv-1", "proj-1", "inst-1", "fp-1")
 	if err := m.prepareSessionInjection("owner-2", ""); err != nil {
@@ -400,7 +413,7 @@ func TestFirstTurnBindPromotesInitialSubset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("status: %v", err)
 	}
-	got := m.presentConversationID("first", st.State == StateDone, st.ConversationID)
+	got := m.presentConversationID("first", st.State == StateDone, st.ConversationID, false)
 	if !jobstore.ValidSessionHandle(got) {
 		t.Fatalf("presentConversationID = %q, want a handle", got)
 	}
@@ -410,5 +423,39 @@ func TestFirstTurnBindPromotesInitialSubset(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(stateDir, "antigravity-cli", "conversations", "first.db")); err != nil {
 		t.Fatalf("first-turn capture not promoted: %v", err)
+	}
+}
+
+// TestSessionSlotReclaimedAfterOwnerDiedWithoutSentinel pins the restart
+// rule: a previous owner whose process is gone (host reboot, service
+// restart, kill) must not hold the session slots until JobTTL reaps it.
+// The recovery pass records the interruption separately, so switching the
+// slots under a dead owner is safe and required; the owner check alone
+// (without the processAlive reclaim in switchSessionSlotsLocked) turns this
+// red. POSIX only: the dead-process fixture spawns and reaps a helper.
+func TestSessionSlotReclaimedAfterOwnerDiedWithoutSentinel(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the dead-process fixture spawns and reaps a POSIX helper")
+	}
+	root, _ := policyRoot(t)
+	m := newManagedManager(t, root, "proj-1", "inst-1", "fp-1")
+	cmd := exec.Command("sh", "-c", "exit 0")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("spawn helper: %v", err)
+	}
+	pid := cmd.Process.Pid
+	ticks, ok := readStartTimeTicks(pid)
+	if !ok {
+		t.Fatalf("read start-time ticks for helper pid %d", pid)
+	}
+	_ = cmd.Wait() // reap: the helper is gone from this boot from here on
+	if _, err := m.store.Create(jobstore.Meta{ID: "owner-dead", PID: pid, StartTimeTicks: ticks, StartedAt: time.Now(), BootID: readBootID()}); err != nil {
+		t.Fatalf("create dead owner: %v", err)
+	}
+	if err := m.prepareSessionInjection("owner-dead", ""); err != nil {
+		t.Fatalf("prepare under dead owner: %v", err)
+	}
+	if err := m.prepareSessionInjection("next", ""); err != nil {
+		t.Fatalf("slots not reclaimed after the owner died without a sentinel: %v", err)
 	}
 }

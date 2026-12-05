@@ -514,8 +514,10 @@ func (m *Manager) conversationLive(convID string) (bool, error) {
 	if err != nil {
 		// Fail closed, like admit and RestoreGate. Without a scan there is no way
 		// to know whether the conversation is busy, and guessing "idle" admits the
-		// second session this check exists to prevent.
-		return false, fmt.Errorf("scan jobs to check whether conversation %s is already running: %w", convID, err)
+		// second session this check exists to prevent. The message carries no id:
+		// under managed-only the caller never gets to see native ids, and this
+		// error can reach a refusal text verbatim.
+		return false, fmt.Errorf("scan jobs to check whether the conversation is already running: %w", err)
 	}
 	for _, id := range ids {
 		meta, err := m.store.Load(id)

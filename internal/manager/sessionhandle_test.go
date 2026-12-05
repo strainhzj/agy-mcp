@@ -390,3 +390,98 @@ func TestStateBudgetEvictsOldestTerminal(t *testing.T) {
 		t.Fatalf("non-terminal job evicted: %v", err)
 	}
 }
+
+// stageContinuationConversation stages a continuation job exactly the way
+// StartJob leaves it: meta carries the resolved native id, ownership binds
+// the job, the marker names the handle it continues, and the terminal result
+// reports whatever id agy itself produced.
+func stageContinuationConversation(t *testing.T, m *Manager, id, handle, requestedNative, reportedNative, project, instance, fingerprint string) {
+	t.Helper()
+	dir, err := m.store.Create(jobstore.Meta{
+		ID:             id,
+		StartedAt:      time.Now(),
+		BootID:         readBootID(),
+		ConversationID: requestedNative,
+	})
+	if err != nil {
+		t.Fatalf("create continuation job %s: %v", id, err)
+	}
+	writeOwnershipFingerprint(t, dir, project, instance, fingerprint)
+	writeResultPayload(t, dir, streamjson.Result{ConversationID: reportedNative, Status: streamjson.StatusSuccess, Response: "the answer"})
+	if err := m.store.WriteExitCode(id, 0); err != nil {
+		t.Fatalf("write sentinel: %v", err)
+	}
+	if err := m.bindJobToHandle(id, handle); err != nil {
+		t.Fatalf("bind continuation to handle: %v", err)
+	}
+}
+
+// TestManagedOnlyContinuationForkDetectedDespiteRequestedID pins path B's
+// consistency guard against the exact shape production creates: StartJob
+// persists the resolved native id in meta.ConversationID, so the output gate
+// must compare the handle's record against the id agy itself reported
+// (progress or result), never against the requested one. Seeding the gate
+// from meta made the comparison always equal and let a silently forked
+// session keep the handle. Removing observedConversationID from the Status
+// gate, or minting for continuations, turns this red.
+func TestManagedOnlyContinuationForkDetectedDespiteRequestedID(t *testing.T) {
+	root, _ := policyRoot(t)
+	m := newManagedManager(t, root, "proj-1", "inst-1", "fp-1")
+	stageDoneConversation(t, m, "first", "native-conv-1", "proj-1", "inst-1", "fp-1")
+	first, err := m.Status("first")
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	handle := first.ConversationID
+	if !jobstore.ValidSessionHandle(handle) {
+		t.Fatalf("first turn returned %q, want a handle", handle)
+	}
+
+	stageContinuationConversation(t, m, "cont", handle, "native-conv-1", "native-forked", "proj-1", "inst-1", "fp-1")
+
+	got, err := m.Status("cont")
+	if err != nil {
+		t.Fatalf("Status on forked continuation: %v", err)
+	}
+	if got.ConversationID != "" {
+		t.Fatalf("forked continuation returned id %q, want the handle withheld", got.ConversationID)
+	}
+	if _, err := jobstore.ReadSessionRecord(m.cfg.StateDir, handle); !os.IsNotExist(err) {
+		t.Fatalf("forked handle record still present (err %v), want it removed", err)
+	}
+	// The fork must not gain a handle of its own on any later read.
+	again, err := m.Status("cont")
+	if err != nil {
+		t.Fatalf("second Status: %v", err)
+	}
+	if again.ConversationID != "" {
+		t.Fatalf("forked continuation minted %q on a later read, want the id withheld", again.ConversationID)
+	}
+}
+
+// TestManagedOnlyContinuationSuccessKeepsHandle is the control for the fork
+// test: when agy reports the handle's own native id, the handle comes back
+// on the concluding read and stays stable afterwards, when the gate's
+// one-shot marker is already consumed and the id resolves by lookup.
+func TestManagedOnlyContinuationSuccessKeepsHandle(t *testing.T) {
+	root, _ := policyRoot(t)
+	m := newManagedManager(t, root, "proj-1", "inst-1", "fp-1")
+	stageDoneConversation(t, m, "first", "native-conv-1", "proj-1", "inst-1", "fp-1")
+	first, err := m.Status("first")
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	handle := first.ConversationID
+
+	stageContinuationConversation(t, m, "cont", handle, "native-conv-1", "native-conv-1", "proj-1", "inst-1", "fp-1")
+
+	for i, want := range []string{handle, handle} {
+		got, err := m.Status("cont")
+		if err != nil {
+			t.Fatalf("Status read %d: %v", i+1, err)
+		}
+		if got.ConversationID != want {
+			t.Fatalf("read %d returned %q, want the handle %q", i+1, got.ConversationID, want)
+		}
+	}
+}

@@ -138,7 +138,7 @@ func (m *Manager) lookupSessionHandleLocked(nativeID string) (string, bool) {
 // managed-only maps it to the opaque handle, minting the record only when
 // done is set, which is the manager's proof the first turn completed
 // successfully (a failed or interrupted run leaves nothing to continue).
-func (m *Manager) presentConversationID(jobID string, done bool, nativeID string) string {
+func (m *Manager) presentConversationID(jobID string, done bool, nativeID string, continuation bool) string {
 	p := m.cfg.Policy
 	switch {
 	case p.SessionsAllowed():
@@ -147,17 +147,26 @@ func (m *Manager) presentConversationID(jobID string, done bool, nativeID string
 		if nativeID == "" {
 			return ""
 		}
-		// A continuation job carries a marker binding it to the handle it
-		// continues; its answer is validated against that handle before the
-		// handle is returned (path B's consistency guard: T6 measured that
-		// agy silently forks a new conversation instead of erroring when the
-		// injected subset cannot resolve the id, so without this check a
-		// contextless fork would masquerade as the session).
-		if h := m.continuationHandleFor(jobID); h != "" {
-			if !done {
-				return h
+		if continuation {
+			// A continuation never mints: the marker binds the job to the
+			// handle it continues, and the output gate validates the id agy
+			// reported against that handle before the handle is returned
+			// (path B's consistency guard: T6 measured that agy silently
+			// forks a new conversation instead of erroring when the
+			// injected subset cannot resolve the id, so without this check
+			// a contextless fork would masquerade as the session).
+			if h := m.continuationHandleFor(jobID); h != "" {
+				if !done {
+					return h
+				}
+				return m.concludeContinuation(jobID, h, nativeID)
 			}
-			return m.concludeContinuation(jobID, h, nativeID)
+			// The marker is consumed (the gate already concluded this job)
+			// or never existed for a job that claims a conversation: either
+			// way a lookup is all a continuation may do. A matching record
+			// is the session's own handle; a missing record is a rejected
+			// fork or an expired session, and the id stays withheld.
+			return m.handleForNative(nativeID, jobID, false)
 		}
 		h := m.handleForNative(nativeID, jobID, done)
 		// A completed first turn's capture is its handle's initial subset:
@@ -196,6 +205,9 @@ func newSessionHandle() (string, error) {
 // is the one that retires dead handles too. Records whose ownership no
 // longer matches this deployment are kept, not reaped: they cannot resolve
 // here, and deleting another deployment's state is not this sweep's call.
+// An old snapshot's records are kept the same way: §5.E promises that a
+// redeployed snapshot does not retroactively destroy the handles of the
+// deployment it replaced (they just never resolve here).
 func (m *Manager) gcExpiredSessions() {
 	handles, err := jobstore.ListSessionHandles(m.cfg.StateDir)
 	if err != nil {
@@ -208,7 +220,11 @@ func (m *Manager) gcExpiredSessions() {
 		if err != nil {
 			continue
 		}
-		if rec.ProjectID != m.cfg.ProjectID || rec.InstanceID != m.cfg.InstanceID {
+		if rec.ProjectID != m.cfg.ProjectID || rec.InstanceID != m.cfg.InstanceID ||
+			rec.SnapshotFingerprint != m.cfg.SnapshotFingerprint {
+			// Foreign ownership or a superseded snapshot: kept, not reaped
+			// (§5.E). They cannot resolve here, and this sweep is not the
+			// place that decides what another deployment's state is worth.
 			continue
 		}
 		if now.After(rec.ExpiresAt) {

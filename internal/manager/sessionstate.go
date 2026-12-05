@@ -159,7 +159,7 @@ func copyWhitelistedTree(srcRoot, dstRoot string) (int64, error) {
 		if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
 			return err
 		}
-		dst, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())
+		dst, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 		if err != nil {
 			return err
 		}
@@ -267,10 +267,18 @@ func (m *Manager) switchSessionSlotsLocked(jobID string) error {
 	if b, err := os.ReadFile(ownerPath); err == nil {
 		prev := strings.TrimSpace(string(b))
 		if prev != "" && prev != jobID {
-			if _, loadErr := m.store.Load(prev); loadErr == nil {
-				// Only the supervisor's terminal sentinel proves the previous
-				// worker can no longer be reading/capturing through the slots.
-				if _, terminal := m.store.ExitCode(prev); !terminal {
+			if prevMeta, loadErr := m.store.Load(prev); loadErr == nil {
+				// Only a terminal sentinel or a dead worker process proves the
+				// previous job can no longer be reading or capturing through
+				// the slots. The sentinel is the normal path; a worker that
+				// died without one was interrupted (host reboot, service
+				// restart, kill) and the recovery pass records that
+				// separately, so reclaiming the slots here is safe and
+				// required: refusing would lock every later job out of the
+				// session until JobTTL reaped the dead job.
+				if !m.processAlive(prevMeta) {
+					log.Printf("session state: previous owner %s is gone without a sentinel; reclaiming the session slots", prev)
+				} else if _, terminal := m.store.ExitCode(prev); !terminal {
 					return fmt.Errorf("session channels still owned by job %s without a terminal sentinel", prev)
 				}
 			}
@@ -368,6 +376,22 @@ func (m *Manager) syncSessionStateLocked(handle string) {
 	}
 }
 
+// observedConversationID reads the conversation id agy itself reported for
+// the job, straight from the supervisor's progress and result files.
+// Unlike Status.ConversationID it never falls back to the requested id: a
+// continuation's meta.ConversationID names the conversation the caller asked
+// to continue, and only agy's own report can reveal a silent fork (path B's
+// consistency guard depends on the difference between the two).
+func (m *Manager) observedConversationID(dir string) string {
+	if prog, ok := jobstore.ReadProgressDir(dir); ok && prog.ConversationID != "" {
+		return prog.ConversationID
+	}
+	if res, ok := readResultPayload(dir); ok {
+		return res.ConversationID
+	}
+	return ""
+}
+
 // processOutbox promotes one job's capture into handle's store, or discards
 // it. Promotion requires the job to have completed successfully and to still
 // report the handle's own native conversation id: T6 measured that agy
@@ -397,8 +421,20 @@ func (m *Manager) processOutbox(jobID, handle string, rec jobstore.SessionRecord
 		log.Printf("session state: job %s ended %s, dropping its capture", jobID, st.State)
 		m.clearOutbox(jobID)
 		return
-	case st.ConversationID != rec.NativeID:
-		log.Printf("session state: job %s continued handle %s but agy reported conversation %s (expected %s); the session forked silently, invalidating the handle and dropping the capture", jobID, handle, st.ConversationID, rec.NativeID)
+	}
+	// Compare against the id agy itself reported, never the requested one:
+	// for a continuation Status.ConversationID is seeded from meta, which is
+	// the very id the handle maps to, so comparing it against the record
+	// would make the fork guard always equal (and always pass).
+	dir, dirErr := m.store.Dir(jobID)
+	if dirErr != nil {
+		log.Printf("session state: job %s unreadable, dropping its capture: %v", jobID, dirErr)
+		m.clearOutbox(jobID)
+		return
+	}
+	observed := m.observedConversationID(dir)
+	if observed != rec.NativeID {
+		log.Printf("session state: job %s continued handle %s but agy reported conversation %s (expected %s); the session forked silently, invalidating the handle and dropping the capture", jobID, handle, observed, rec.NativeID)
 		m.clearOutbox(jobID)
 		if err := jobstore.RemoveSessionRecord(m.cfg.StateDir, handle); err != nil {
 			log.Printf("session state: remove forked handle record: %v", err)
@@ -479,7 +515,7 @@ func (m *Manager) sweepOrphanOutboxes() {
 	for _, e := range entries {
 		name := e.Name()
 		if name == sessionCurrentName {
-			continue // fixed slot symlink, never an orphan job
+			continue // the fixed slot directory, never an orphan job
 		}
 		jobID := strings.TrimSuffix(name, ".handle")
 		if seen[jobID] {

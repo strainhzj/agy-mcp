@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/tphakala/agy-mcp/v2/internal/jobstore"
+	"github.com/tphakala/agy-mcp/v2/internal/policy"
 	"github.com/tphakala/agy-mcp/v2/internal/streamjson"
 )
 
@@ -224,6 +225,10 @@ func (m *Manager) Status(id string) (Status, error) {
 	if err := m.ownershipRefused(id); err != nil {
 		return Status{}, err
 	}
+	meta, err := m.store.Load(id)
+	if err != nil {
+		return Status{}, err
+	}
 	st, err := m.status(id)
 	if err != nil {
 		return Status{}, err
@@ -232,7 +237,26 @@ func (m *Manager) Status(id string) (Status, error) {
 	// maps it to this instance's opaque continuation handle (minting one when
 	// the run completed, which is what makes the handle's provenance a
 	// successful first turn), disabled strips it.
-	st.ConversationID = m.presentConversationID(id, st.State == StateDone, st.ConversationID)
+	//
+	// The id handed to the managed-only gate is the one agy itself reported
+	// (progress and result files), never meta.ConversationID: for a
+	// continuation meta carries the very id the handle resolves to, so
+	// feeding it back would make the silent-fork guard compare the record
+	// against itself and never fire. Continuation-ness comes from meta: a
+	// fresh run has no requested conversation, and the profile refuses
+	// conversation_id on fresh runs. Upstream (allow) keeps the meta-seeded
+	// id: an explicit continuation already knows its conversation, and its
+	// progress/result files may lag or stay absent.
+	nativeID := st.ConversationID
+	if m.cfg.Policy.SessionPolicy == policy.SessionPolicyManagedOnly {
+		dir, dirErr := m.store.Dir(id)
+		if dirErr != nil {
+			return Status{}, dirErr
+		}
+		nativeID = m.observedConversationID(dir)
+	}
+	st.ConversationID = m.presentConversationID(id, st.State == StateDone,
+		nativeID, meta.ConversationID != "")
 	return st, nil
 }
 
@@ -298,7 +322,12 @@ func (m *Manager) status(id string) (Status, error) {
 	// never as a success. The relabel touches only the partial branch (Partial
 	// is set nowhere else in recoverInterrupted), leaving complete
 	// payload-backed results untouched.
-	if m.cfg.Policy.Protected() && recovered.Partial {
+	if m.cfg.Policy.Protected() && recovered.Partial && recovered.FailureReason == "" {
+		// A partial answer that already carries its own failure reason
+		// (quota exhausted, credits wall) failed on its own before the
+		// supervisor vanished; the true reason must not be relabeled away.
+		// Only a reason-less partial is the supervisor-interruption shape
+		// this branch exists to name.
 		recovered.State = StateFailed
 		recovered.FailureReason = ReasonInterrupted
 		recovered.Error = "the supervisor exited before the job completed; the captured text is partial and may cut off mid-answer"

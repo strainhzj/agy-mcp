@@ -570,7 +570,9 @@ func (m *Manager) checkPolicy() CheckResult {
 	if !p.Restricted() && p.Profile == "" && !p.RequireHTTPToken && p.SessionsAllowed() &&
 		!p.ForceSandbox && !p.DisableSkipPermissions && !p.DisableContinueLatest &&
 		p.MaxTimeout == 0 && len(p.AllowedModels) == 0 && len(p.AllowedAgents) == 0 &&
-		m.cfg.StateBudgetBytes == 0 && !m.cfg.HTTPGuard.Limited() && m.cfg.SessionTTL == 0 {
+		m.cfg.StateBudgetBytes == 0 && !m.cfg.HTTPGuard.Limited() && m.cfg.SessionTTL == 0 &&
+		!p.DisableJSONSchema && !p.InlineJSONSchemaOnly && !p.DisableAgentSelection &&
+		!p.Mode.DisableClientMode && p.Mode.FixedMode == "" && len(p.AllowedHosts) == 0 {
 		return CheckResult{checkPolicyName, CheckPass, "unrestricted (default)"}
 	}
 	// Re-validate a copy: ValidateAndNormalize rewrites path fields to

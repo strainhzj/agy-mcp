@@ -1030,15 +1030,14 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 // before spawning. Every managed-only job owns the slots, including first
 // turns (empty injection, capture only). Any other session policy returns
 // empty channels and keeps the exact pre-path-B spawn shape.
-func (m *Manager) openSessionChannels(id, sessionHandle string) (string, string, error) {
+func (m *Manager) openSessionChannels(id, sessionHandle string) (sessionOut, sessionIn string, err error) {
 	if m.cfg.Policy.SessionPolicy != policy.SessionPolicyManagedOnly {
 		return "", "", nil
 	}
-	sessionOut := sessionOutMount + "/" + sessionCurrentName
+	sessionOut = sessionOutMount + "/" + sessionCurrentName
 	if err := m.prepareSessionInjection(id, sessionHandle); err != nil {
 		return "", "", fmt.Errorf("stage session subset: %w", err)
 	}
-	sessionIn := ""
 	if sessionHandle != "" {
 		if err := m.markContinuation(id, sessionHandle); err != nil {
 			return "", "", fmt.Errorf("mark continuation: %w", err)

@@ -502,7 +502,16 @@ func writeTerminalSentinel(jobDir string, waitErr error, externalStop, timedOut,
 	}
 	if ee, ok := errors.AsType[*exec.ExitError](waitErr); ok && sigtermDeath(ee) &&
 		!closed(timedOut) && !closed(cancelled) {
-		if _, err := os.Stat(jobstore.CancelPath(jobDir)); err != nil {
+		// An unflagged SIGTERM death can only be an external termination or a
+		// manager cancel whose observation lost the race; the cancel sentinel
+		// file on disk is the ground truth (the manager writes it before its
+		// signal). Present: write the sentinel (cancelled). Absent: the signal
+		// came from outside, so leave the sentinel unwritten and let the
+		// restore path report interrupted, exactly as on the channel-observed
+		// path.
+		_, statErr := os.Stat(jobstore.CancelPath(jobDir))
+		cancelFilePresent := statErr == nil
+		if !cancelFilePresent {
 			return nil
 		}
 	}

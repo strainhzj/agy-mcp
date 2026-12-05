@@ -138,9 +138,15 @@ usual shape on this kind of host), the unit's boundaries are prepared once
 by a root-side script and the launcher self-enrolls: a writable cgroup
 subtree with memory/cpu/pids limits, and an nftables output whitelist scoped
 to that subtree (instance outbound TCP only to the model proxy port;
-everything else kernel-dropped, worker included). Run as root:
+everything else kernel-dropped, worker included; the instance's own
+replies are accepted as established traffic). Run as root:
 
     sudo ./setup-pi-local-root.sh /sys/fs/cgroup/agy-pi-review <run-user> 3128
+
+Preflight the ruleset first (real kernel nft --check, no mutation; useful
+before a deployment and after any change to the script):
+
+    sudo PI_SETUP_DRY_RUN=1 ./setup-pi-local-root.sh /sys/fs/cgroup/agy-pi-review <run-user> 3128
 
 then set `PI_CGROUP=/sys/fs/cgroup/agy-pi-review` in the instance env. The
 launcher refuses a set-but-unusable PI_CGROUP, so the ordering is: setup

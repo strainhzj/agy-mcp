@@ -1034,11 +1034,21 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 	// Returning the raw native id under managed-only would make StartJob
 	// disagree with the replay path and re-open the F-09(2) leak on the first
 	// caller that skips AwaitConversationID.
-	convID := req.ConversationID
+	return Job{ID: id, ConversationID: m.callerConversationID(req), State: StateRunning}, nil
+}
+
+// callerConversationID derives the value Job.ConversationID carries back to
+// the caller, per the session policy: managed-only echoes the opaque handle
+// (req.ConversationID holds the native id at this point, which must never
+// reach a caller, and req.sessionHandle is the handle it sent); allow keeps
+// upstream's native passthrough byte-identical; disabled has nothing to
+// return. The idempotent-replay path and Status produce the same shape, so
+// every StartJob caller sees one consistent contract.
+func (m *Manager) callerConversationID(req StartRequest) string {
 	if m.cfg.Policy.SessionPolicy == policy.SessionPolicyManagedOnly {
-		convID = req.sessionHandle
+		return req.sessionHandle
 	}
-	return Job{ID: id, ConversationID: convID, State: StateRunning}, nil
+	return req.ConversationID
 }
 
 // openSessionChannels provisions the path B session mounts for a job (the

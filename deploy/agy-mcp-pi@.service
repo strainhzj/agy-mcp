@@ -85,7 +85,7 @@ IPAddressDeny=any
 # a setuid-root bubblewrap is refused under this unit by design.
 ProtectHome=read-only
 ProtectSystem=strict
-ReadWritePaths=/var/lib/agy-mcp
+ReadWritePaths=/var/lib/agy-mcp/%i
 
 [Install]
 WantedBy=multi-user.target

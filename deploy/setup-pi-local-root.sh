@@ -26,6 +26,11 @@ PROXY_PORT=${3:-3128}
 # (and keep the proxy port if one is used); the whitelist is destination
 # port only, so keep the list to exactly what the model traffic needs.
 ALLOW_TCP=${PI_SETUP_ALLOW_TCP:-$PROXY_PORT}
+# Optional destination IP the allowed TCP ports may connect to (for example
+# the proxy host, 192.168.5.60). Without it the whitelist stays
+# destination-port-only, which lets the instance reach ANY host on those
+# ports; set it whenever the egress peer is a fixed address.
+ALLOW_DST=${PI_SETUP_DST:-}
 MEM_MAX=${PI_SETUP_MEM_MAX:-1G}
 CPU_MAX=${PI_SETUP_CPU_MAX:-200000 100000}
 PIDS_MAX=${PI_SETUP_PIDS_MAX:-128}
@@ -76,21 +81,54 @@ chmod 700 "$CG"
 # users' traffic are untouched.
 nft list table inet "$TABLE" >/dev/null 2>&1 && nft delete table inet "$TABLE"
 CG_NAME=$(basename "$CG")
+# socket cgroupv2 matching counts levels below the cgroup2 mount root, so a
+# hardcoded level silently misses any nested subtree. Compute the depth of
+# CG under the mountpoint (/sys/fs/cgroup is asserted to be the mountpoint
+# above): a top-level subtree is level 1, each further segment adds one.
+CG_ROOT=/sys/fs/cgroup
+CG_REL=${CG#"$CG_ROOT"}
+CG_REL=${CG_REL#/}
+[ -n "$CG_REL" ] || die "cgroup $CG is the cgroup2 root; the egress whitelist needs a subtree"
+LVL=$(printf '%s' "$CG_REL" | awk '{ n = 1; for (i = 1; i <= length($0); i++) if (substr($0, i, 1) == "/") n++; print n }')
 case "$ALLOW_TCP" in
     *,*) PORT_MATCH="{ $ALLOW_TCP }" ;;
     *)   PORT_MATCH="$ALLOW_TCP" ;;
 esac
+# The chain policy stays accept because the chain sees the whole host's
+# output: every rule below is scoped to this instance's cgroup. The old
+# single drop rule only matched TCP destination ports, which left UDP
+# (DNS aside), ICMP and raw sockets wide open and allowed any destination
+# IP on the whitelisted ports. The shape now is: accept exactly what the
+# instance needs, then drop everything else it sends. UDP 53 stays open for
+# resolver traffic; when ALLOW_DST names the egress peer, TCP is further
+# pinned to that address and IPv6 egress (unused by the deployment) drops.
+case "$ALLOW_DST" in
+    '')
+        TCP_ACCEPT="socket cgroupv2 level $LVL \"$CG_NAME\" tcp dport $PORT_MATCH counter accept"
+        ;;
+    *)
+        TCP_ACCEPT="socket cgroupv2 level $LVL \"$CG_NAME\" ip daddr $ALLOW_DST tcp dport $PORT_MATCH counter accept"
+        ;;
+esac
+# When the TCP peer is pinned to an address, IPv6 egress (unused by this
+# deployment) drops with everything else non-whitelisted.
+V6_RULE=""
+if [ -n "$ALLOW_DST" ]; then
+    V6_RULE=$(printf '\t\tmeta nfproto ipv6 socket cgroupv2 level %s "%s" counter drop\n' "$LVL" "$CG_NAME")
+fi
 nft -f - <<EOF
 table inet $TABLE {
 	chain egress {
 		type filter hook output priority filter; policy accept;
-		socket cgroupv2 level 1 "$CG_NAME" tcp dport != $PORT_MATCH counter drop
+		$TCP_ACCEPT
+		socket cgroupv2 level $LVL "$CG_NAME" udp dport 53 counter accept
+$V6_RULE		socket cgroupv2 level $LVL "$CG_NAME" counter drop
 	}
 }
 EOF
 
 printf 'ok: cgroup %s (memory=%s cpu=%s pids=%s) owned by %s\n' "$CG" "$MEM_MAX" "$CPU_MAX" "$PIDS_MAX" "$RUN_USER"
-printf 'ok: nft egress whitelist active for table "%s" (cgroup "%s"): outbound tcp limited to port(s) %s\n' "$TABLE" "$CG_NAME" "$ALLOW_TCP"
+printf 'ok: nft egress whitelist active for table "%s" (cgroup "%s" level %s): tcp %s accept%s, udp/53 accept, rest dropped\n' "$TABLE" "$CG_NAME" "$LVL" "$PORT_MATCH" "$([ -n "$ALLOW_DST" ] && printf ' to %s' "$ALLOW_DST" || printf '')"
 printf 'verify (as %s, after the instance starts): a probe from inside the\n' "$RUN_USER"
 printf 'instance to an unrelated port must hang/deny while the proxy path works;\n'
 printf 'a probe that SUCCEEDS means the boundary is absent and the endpoint must\n'

@@ -43,6 +43,14 @@
 
 set -eu
 
+# Failure helper: defined before any check that can trigger it (sh resolves
+# functions at call time, so a late definition would turn the first refused
+# precondition into "die: not found" and lose the diagnosis).
+die() {
+    printf 'launch-pi: %s\n' "$1" >&2
+    exit 1
+}
+
 # ---------------------------------------------------------------------------
 # Configuration, all from the environment (see pi.env.example).
 # ---------------------------------------------------------------------------
@@ -110,11 +118,6 @@ fi
 # Precondition checks (fail closed).
 # ---------------------------------------------------------------------------
 
-die() {
-    printf 'launch-pi: %s\n' "$1" >&2
-    exit 1
-}
-
 [ -n "$PI_BWRAP" ] || die "bwrap not found on PATH; the pi profile requires the bubblewrap isolation layer"
 [ -x "$PI_BWRAP" ] || die "bwrap at $PI_BWRAP is not executable"
 [ -n "$PI_AGY_BIN" ] || die "agy not found on PATH; set PI_AGY_BIN to the pinned agy binary"
@@ -177,6 +180,11 @@ fi
 # The pass must be all-or-nothing: stderr is captured and any report (an
 # unreadable file, a vanished entry, a fork failure) is fatal, because a
 # truncated digest must never become this deployment's identity.
+# The fingerprint pass writes its stderr under the control dir, so the
+# control dir must exist before it runs (it used to be created later, and a
+# first run without a staged identity failed the pass on the missing file).
+mkdir -p "$PI_CONTROL_DIR" "$PI_STATE_DIR"
+chmod 700 "$PI_CONTROL_DIR" "$PI_STATE_DIR"
 fp_err="$PI_CONTROL_DIR/.fingerprint.err"
 PI_SNAPSHOT_FINGERPRINT=$(cd "$PI_SNAPSHOT_DIR" && {
     find . -xdev -type d -print
@@ -409,8 +417,17 @@ chmod 555 "$stage/bin/agy-mcp"
         # the service identity if a provider rotates refresh tokens between
         # jobs (see README.md).
         printf '  --ro-bind-try /seed /seed \\\n'
-        printf '  --ro-bind-try /sesslive/current /sesslive/current \\\n'
-        printf '  --bind-try /sessout/current /sessout/current \\\n'
+        # The session channels exist only under managed-only: binding them
+        # into a disabled worker would hand it the retained live session
+        # subset and a writable control-plane host directory after a Phase
+        # 3.4 rollback to disabled (the rollback must close path B, not keep
+        # its mounts). /sessout remains a writable host mount by design while
+        # managed-only needs it for path B capture; it is never bound
+        # otherwise.
+        if [ "$PI_SESSION_POLICY" = managed-only ]; then
+            printf '  --ro-bind-try /sesslive/current /sesslive/current \\\n'
+            printf '  --bind-try /sessout/current /sessout/current \\\n'
+        fi
         printf '  --size %s --tmpfs /home/worker/.gemini \\\n' "$PI_GEMINI_TMPFS_BYTES"
     else
         # No service identity provisioned: agy starts unconfigured, and the
@@ -435,9 +452,14 @@ chmod 555 "$stage/bin/agy-mcp"
         # agy exits copies the whitelisted subset back into the capture outbox
         # (path B, docs/pi-sandbox-hardening.md §3 T6). Without those vars the
         # block is exactly the old shape: seed, exec, exit with agy's code.
-        printf '  /bin/sh -c '\''cd "${AGY_WORKER_CWD:-/workspace}" 2>/dev/null || true; cp -a /seed/. /home/worker/.gemini/ 2>/dev/null || true; if [ -n "${AGY_SESSION_IN:-}" ] && [ -d "$AGY_SESSION_IN" ]; then cp -a "$AGY_SESSION_IN/." /home/worker/.gemini/ 2>/dev/null || true; fi; if [ -z "${AGY_SESSION_OUT:-}" ]; then exec /agy/agy "$@"; fi; /agy/agy "$@"; rc=$?; mkdir -p "$AGY_SESSION_OUT/antigravity-cli/cache" 2>/dev/null; for d in brain conversations implicit; do cp -a "/home/worker/.gemini/antigravity-cli/$d" "$AGY_SESSION_OUT/antigravity-cli/" 2>/dev/null; done; cp -a "/home/worker/.gemini/antigravity-cli/jetbox_summaries_proto.pb" "$AGY_SESSION_OUT/antigravity-cli/jetbox_summaries_proto.pb" 2>/dev/null; cp -a "/home/worker/.gemini/antigravity-cli/cache/last_conversations.json" "$AGY_SESSION_OUT/antigravity-cli/cache/last_conversations.json" 2>/dev/null; exit $rc'\'' agy "$@"\n'
+        # The three control-plane variables are unset before agy execs: they
+        # are the wrapper's and the generated entrypoint's to consume, never
+        # the worker's environment (the capture code stashes the outbox path
+        # in a shell variable first). Both stages also apply in the
+        # no-identity branch below.
+        printf '  /bin/sh -c '\''cd "${AGY_WORKER_CWD:-/workspace}" 2>/dev/null || true; cp -a /seed/. /home/worker/.gemini/ 2>/dev/null || true; if [ -n "${AGY_SESSION_IN:-}" ] && [ -d "$AGY_SESSION_IN" ]; then cp -a "$AGY_SESSION_IN/." /home/worker/.gemini/ 2>/dev/null || true; fi; if [ -z "${AGY_SESSION_OUT:-}" ]; then unset AGY_WORKER_CWD AGY_SESSION_IN AGY_SESSION_OUT; exec /agy/agy "$@"; fi; SESSION_OUT_DIR=$AGY_SESSION_OUT; unset AGY_WORKER_CWD AGY_SESSION_IN AGY_SESSION_OUT; /agy/agy "$@"; rc=$?; mkdir -p "$SESSION_OUT_DIR/antigravity-cli/cache" 2>/dev/null; for d in brain conversations implicit; do cp -a "/home/worker/.gemini/antigravity-cli/$d" "$SESSION_OUT_DIR/antigravity-cli/" 2>/dev/null; done; cp -a "/home/worker/.gemini/antigravity-cli/jetbox_summaries_proto.pb" "$SESSION_OUT_DIR/antigravity-cli/jetbox_summaries_proto.pb" 2>/dev/null; cp -a "/home/worker/.gemini/antigravity-cli/cache/last_conversations.json" "$SESSION_OUT_DIR/antigravity-cli/cache/last_conversations.json" 2>/dev/null; exit $rc'\'' agy "$@"\n'
     else
-        printf '  /agy/agy "$@"\n'
+        printf '  /bin/sh -c '\''cd "${AGY_WORKER_CWD:-/workspace}" 2>/dev/null || true; unset AGY_WORKER_CWD AGY_SESSION_IN AGY_SESSION_OUT; exec /agy/agy "$@"'\'' agy "$@"\n'
     fi
 } > "$stage/bin/agy-wrapped"
 chmod 555 "$stage/bin/agy-wrapped"
@@ -455,6 +477,18 @@ chmod 555 "$stage/bin/agy-wrapped"
     printf 'export PATH=/usr/local/bin:/usr/bin:/bin\n'
     printf "export LANG='%s'\n" "$PI_LANG"
     printf "export TZ='%s'\n" "$PI_TZ"
+    if [ -n "$PI_CGROUP" ]; then
+        printf '# Enroll this process tree into the prepared cgroup subtree BEFORE the
+'
+        printf '# cold-start probe: resource caps and the nft egress whitelist scope apply
+'
+        printf '# from here on, worker included (membership is inherited), so the probe
+'
+        printf '# itself is bounded and egress-scoped like every later job.
+'
+        printf 'echo "$$" > /cgroup/cgroup.procs
+'
+    fi
     printf '# Cold start: the worker path (wrapper, inner namespace, pinned agy) must\n'
     printf '# answer before the service opens its port. This runs BEFORE any\n'
     printf '# AGY_MCP_* variable is exported, so the probe proves the worker starts\n'
@@ -491,12 +525,6 @@ chmod 555 "$stage/bin/agy-wrapped"
     printf 'export AGY_MCP_REQUIRE_HTTP_TOKEN=true\n'
     printf 'export AGY_MCP_HTTP_TOKEN="$(cat /stage/run-control/token)"\n'
     printf 'export AGY_MCP_AGY_PATH=/stage/bin/agy-wrapped\n'
-    if [ -n "$PI_CGROUP" ]; then
-        printf '# Enroll this process tree into the prepared cgroup subtree: resource\n'
-        printf '# caps and the nft egress whitelist scope apply from here on, worker\n'
-        printf '# included (membership is inherited).\n'
-        printf 'echo "$$" > /cgroup/cgroup.procs\n'
-    fi
     printf 'exec /stage/bin/agy-mcp -http "%s"\n' "$PI_LISTEN_ADDR"
 } > "$stage/launch.sh"
 chmod 555 "$stage/launch.sh"

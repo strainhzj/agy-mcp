@@ -467,54 +467,58 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 	// after it could be missed by a poller that observes the sentinel first.
 	outcome.persist(jobDir, errW)
 
+	// Classification and the terminal sentinel write live in
+	// writeTerminalSentinel; it decides between the external-stop shape (no
+	// sentinel, restore reports interrupted) and the recorded exit codes.
+	return writeTerminalSentinel(jobDir, waitErr, externalStop, timedOut, cancelled)
+}
+
+// writeTerminalSentinel applies the supervisor's termination overrides and
+// writes the exit-code sentinel that marks the job terminal. An external stop
+// returns without the sentinel on purpose: no sentinel means the restore path
+// classifies the job as interrupted, per the Phase 1 restart rule that a
+// supervisor's death must stay visible to the caller.
+//
+// closed(externalStop) alone is not a sound discriminator for that external
+// stop, though: a systemd stop SIGTERMs the whole control group at once, so
+// agy can be reaped before the signal goroutine has forwarded the signal, or
+// while the select in run can still choose done over the now-ready external
+// channel. externalStop then never closes, and the raw wait status reports a
+// SIGTERM death that resolveExitCode would write as ExitSIGTERM, misreporting
+// the infrastructure stop as a cancel (the F-08 race; MEASURED 2026-12-03 in
+// the opposite interleaving, covered by
+// TestSupervisorExternalTermLeavesSentinelAbsent). The cancel sentinel file is
+// the ground truth, because the manager writes it BEFORE its signal: for a
+// SIGTERM signal death with neither the timeout nor the cancel flag closed
+// (both close before the supervisor's own Terminate, so an unflagged SIGTERM
+// death can only come from outside), an absent file means the SIGTERM was
+// external, and the sentinel is left unwritten so the restore path reports
+// interrupted exactly as on the channel-observed path. A present file means a
+// manager cancel the supervisor missed observing in time, and the sentinel is
+// still written (cancelled).
+func writeTerminalSentinel(jobDir string, waitErr error, externalStop, timedOut, cancelled <-chan struct{}) error {
+	if closed(externalStop) {
+		return nil
+	}
+	if ee, ok := errors.AsType[*exec.ExitError](waitErr); ok && sigtermDeath(ee) &&
+		!closed(timedOut) && !closed(cancelled) {
+		if _, err := os.Stat(jobstore.CancelPath(jobDir)); err != nil {
+			return nil
+		}
+	}
 	code := 0
 	if waitErr != nil {
 		if ee, ok := errors.AsType[*exec.ExitError](waitErr); ok {
 			code = ee.ExitCode()
 			if code < 0 {
-				// Killed by a signal. Classify by which signal so an OOM kill or a
-				// crash is reported as a failure, not mistaken for a user cancel.
+				// Killed by a signal. Classify by which signal so an OOM kill
+				// or a crash is reported as a failure, not mistaken for a user
+				// cancel.
 				code = signalExitCode(ee)
 			}
 		} else {
 			code = 1
 		}
-	}
-	// Apply the supervisor's termination overrides: a timeout or a cancel keeps its
-	// meaning even when it escalated to SIGKILL (raw 137). timedOut/cancelled are
-	// closed before the kill, so they are observable by the time Wait returns.
-	// Guarding on waitErr != nil keeps a job that finished naturally at the instant
-	// the timer fired (a natural success has waitErr == nil) from being mislabeled.
-	// An external stop returns without the sentinel on purpose: no sentinel means
-	// the restore path classifies the job as interrupted, per the Phase 1 restart
-	// rule that a supervisor's death must stay visible to the caller.
-	//
-	// closed(externalStop) alone is not a sound discriminator for that external
-	// stop, though: a systemd stop SIGTERMs the whole control group at once, so
-	// agy can be reaped before the signal goroutine has forwarded the signal, or
-	// while the select above can still choose done over the now-ready external
-	// channel. externalStop then never closes, and the raw wait status below
-	// reports a SIGTERM death that resolveExitCode would write as ExitSIGTERM,
-	// misreporting the infrastructure stop as a cancel (the F-08 race; MEASURED
-	// 2026-12-03 in the opposite interleaving, where the fix is already covered
-	// by TestSupervisorExternalTermLeavesSentinelAbsent). The cancel sentinel file
-	// is the ground truth, because the manager writes it BEFORE its signal: for a
-	// SIGTERM signal death with neither the timeout nor the cancel flag closed
-	// (both close before the supervisor's own Terminate, so an unflagged SIGTERM
-	// death can only come from outside), an absent file means the SIGTERM was
-	// external, and the sentinel is left unwritten so the restore path reports
-	// interrupted exactly as on the channel-observed path.
-	externallyStopped := closed(externalStop)
-	if !externallyStopped {
-		if ee, ok := errors.AsType[*exec.ExitError](waitErr); ok && sigtermDeath(ee) &&
-			!closed(timedOut) && !closed(cancelled) {
-			if _, err := os.Stat(jobstore.CancelPath(jobDir)); err != nil {
-				externallyStopped = true
-			}
-		}
-	}
-	if externallyStopped {
-		return nil
 	}
 	return jobstore.WriteExitCodeDir(jobDir, resolveExitCode(code, waitErr != nil, closed(timedOut), closed(cancelled)))
 }

@@ -567,12 +567,7 @@ func (m *Manager) checkStaleJobs() CheckResult {
 // check passing.
 func (m *Manager) checkPolicy() CheckResult {
 	p := m.cfg.Policy
-	if !p.Restricted() && p.Profile == "" && !p.RequireHTTPToken && p.SessionsAllowed() &&
-		!p.ForceSandbox && !p.DisableSkipPermissions && !p.DisableContinueLatest &&
-		p.MaxTimeout == 0 && len(p.AllowedModels) == 0 && len(p.AllowedAgents) == 0 &&
-		m.cfg.StateBudgetBytes == 0 && !m.cfg.HTTPGuard.Limited() && m.cfg.SessionTTL == 0 &&
-		!p.DisableJSONSchema && !p.InlineJSONSchemaOnly && !p.DisableAgentSelection &&
-		!p.Mode.DisableClientMode && p.Mode.FixedMode == "" && len(p.AllowedHosts) == 0 {
+	if policyUnrestricted(p, m.cfg.StateBudgetBytes, m.cfg.HTTPGuard, m.cfg.SessionTTL) {
 		return CheckResult{checkPolicyName, CheckPass, "unrestricted (default)"}
 	}
 	// Re-validate a copy: ValidateAndNormalize rewrites path fields to
@@ -636,6 +631,20 @@ func (m *Manager) checkPolicy() CheckResult {
 		say("%s is required under the protected profile", config.EnvProjectManifest)
 	}
 	return CheckResult{checkPolicyName, verdict, strings.TrimPrefix(b.String(), "\n")}
+}
+
+// policyUnrestricted reports whether no policy surface is configured at all,
+// the shape doctor labels "unrestricted (default)". Every policy knob a
+// future change adds must join this condition, or a default-profile
+// deployment with that knob set silently starts reporting a configured
+// policy.
+func policyUnrestricted(p policy.Policy, stateBudget int64, guard config.HTTPGuard, sessionTTL time.Duration) bool {
+	return !p.Restricted() && p.Profile == "" && !p.RequireHTTPToken && p.SessionsAllowed() &&
+		!p.ForceSandbox && !p.DisableSkipPermissions && !p.DisableContinueLatest &&
+		p.MaxTimeout == 0 && len(p.AllowedModels) == 0 && len(p.AllowedAgents) == 0 &&
+		stateBudget == 0 && !guard.Limited() && sessionTTL == 0 &&
+		!p.DisableJSONSchema && !p.InlineJSONSchemaOnly && !p.DisableAgentSelection &&
+		!p.Mode.DisableClientMode && p.Mode.FixedMode == "" && len(p.AllowedHosts) == 0
 }
 
 // readOwnershipRecord reads one job dir's ownership record for doctor's scan.

@@ -907,29 +907,12 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 	// creation (the dir is removed below the same way): a continuation that
 	// silently lost its subset loses the thread (T6 measured agy's behavior),
 	// and a first turn without a capture leaves its handle nothing to inject.
-	sessionOut := ""
-	sessionIn := ""
-	if m.cfg.Policy.SessionPolicy == policy.SessionPolicyManagedOnly {
-		sessionOut = sessionOutMount + "/" + sessionCurrentName
-		// The wrapper captures into the fixed current directory after agy
-		// exits; switchSessionSlotsLocked creates it before spawning. Every
-		// managed-only job owns the slots, including first turns (empty
-		// injection, capture only).
-		if err := m.prepareSessionInjection(id, req.sessionHandle); err != nil {
-			_ = m.store.Remove(id)
-			m.removeContinuationState(id)
-			m.releaseKey(key)
-			return Job{}, fmt.Errorf("stage session subset: %w", err)
-		}
-		if req.sessionHandle != "" {
-			if err := m.markContinuation(id, req.sessionHandle); err != nil {
-				_ = m.store.Remove(id)
-				m.removeContinuationState(id)
-				m.releaseKey(key)
-				return Job{}, fmt.Errorf("mark continuation: %w", err)
-			}
-			sessionIn = sessionLiveMount + "/" + sessionCurrentName
-		}
+	sessionOut, sessionIn, err := m.openSessionChannels(id, req.sessionHandle)
+	if err != nil {
+		_ = m.store.Remove(id)
+		m.removeContinuationState(id)
+		m.releaseKey(key)
+		return Job{}, err
 	}
 
 	cmd := exec.Command(m.cfg.SupervisorExe, "run-job", dir)
@@ -1033,6 +1016,36 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 	// is AwaitConversationID's job, paid only by the caller that reports the id in
 	// its own response.
 	return Job{ID: id, ConversationID: req.ConversationID, State: StateRunning}, nil
+}
+
+// openSessionChannels provisions the path B session mounts for a job (the
+// caller removes the job dir and releases the gate key on the error it
+// returns, the same teardown as every other creation failure). Every
+// managed-only job gets a capture outbox, and a continuation also gets its
+// handle's stored subset staged into the sessions-live channel before the
+// worker spawns: a continuation that silently lost its subset loses the
+// thread (T6 measured agy's behavior), and a first turn without a capture
+// leaves its handle nothing to inject. The wrapper captures into the fixed
+// current directory after agy exits; switchSessionSlotsLocked creates it
+// before spawning. Every managed-only job owns the slots, including first
+// turns (empty injection, capture only). Any other session policy returns
+// empty channels and keeps the exact pre-path-B spawn shape.
+func (m *Manager) openSessionChannels(id, sessionHandle string) (string, string, error) {
+	if m.cfg.Policy.SessionPolicy != policy.SessionPolicyManagedOnly {
+		return "", "", nil
+	}
+	sessionOut := sessionOutMount + "/" + sessionCurrentName
+	if err := m.prepareSessionInjection(id, sessionHandle); err != nil {
+		return "", "", fmt.Errorf("stage session subset: %w", err)
+	}
+	sessionIn := ""
+	if sessionHandle != "" {
+		if err := m.markContinuation(id, sessionHandle); err != nil {
+			return "", "", fmt.Errorf("mark continuation: %w", err)
+		}
+		sessionIn = sessionLiveMount + "/" + sessionCurrentName
+	}
+	return sessionOut, sessionIn, nil
 }
 
 // abortSpawn tears down a supervisor that was started but cannot be recorded as

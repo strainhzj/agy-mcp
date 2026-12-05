@@ -6,6 +6,6 @@ package supervisor
 // proc.Supported before the cancel wait. It returns channels that never fire so
 // the package compiles; the second channel exists for the POSIX external-
 // termination path and is meaningless here.
-func waitForCancel(_ string) (cancel <-chan struct{}, external <-chan struct{}, stop func()) {
+func waitForCancel(_ string) (cancel, external <-chan struct{}, stop func()) {
 	return make(chan struct{}), make(chan struct{}), func() {}
 }

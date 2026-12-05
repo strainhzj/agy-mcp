@@ -154,7 +154,7 @@ func copyWhitelistedTree(srcRoot, dstRoot string) (int64, error) {
 		if err != nil {
 			return err
 		}
-		defer src.Close()
+		defer func() { _ = src.Close() }()
 		dstPath := filepath.Join(dstRoot, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
 			return err
@@ -164,7 +164,9 @@ func copyWhitelistedTree(srcRoot, dstRoot string) (int64, error) {
 			return err
 		}
 		if _, err := io.Copy(dst, src); err != nil {
-			dst.Close()
+			// The copy error is the one to report; closing a file that just
+			// failed a write cannot produce a better one.
+			_ = dst.Close()
 			return err
 		}
 		return dst.Close()

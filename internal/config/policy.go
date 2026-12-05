@@ -772,33 +772,43 @@ func applyProfileRequirements(c *Config) error {
 	if _, set := os.LookupEnv(EnvStateDir); !set || os.Getenv(EnvStateDir) == "" {
 		return fmt.Errorf("%s is required under profile %s: give this instance its own job-state directory, never the default or a shared one", EnvStateDir, policy.ProfilePi)
 	}
-	// The state directory is instance-private state: job ownership, session
-	// handles and captured output all live here, so a group- or world-bit
-	// would let another local account read or tamper with them. The launcher
-	// creates the directory 0700; refuse a wider one instead of serving from
-	// it, and create a missing one 0700 so the invariant holds before the
-	// first job. POSIX-only for the same reason as the manifest permission
-	// check (internal/policy): Windows derives the mode from the read-only
-	// bit alone, so the check cannot say anything meaningful there.
-	if info, err := os.Stat(c.StateDir); err == nil {
-		if !info.IsDir() {
-			return fmt.Errorf("%s %q is not a directory", EnvStateDir, c.StateDir)
-		}
-		if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
-			return fmt.Errorf("%s %q is group- or world-accessible (%s); keep the instance state directory private (0700)", EnvStateDir, c.StateDir, info.Mode().Perm())
-		}
-	} else if os.IsNotExist(err) {
-		if err := os.MkdirAll(c.StateDir, 0o700); err != nil {
-			return fmt.Errorf("create %s %q: %w", EnvStateDir, c.StateDir, err)
-		}
-	} else {
-		return fmt.Errorf("stat %s %q: %w", EnvStateDir, c.StateDir, err)
+	if err := applyStateDirPrivacy(c); err != nil {
+		return err
 	}
 	if c.InstanceID == "" {
 		return fmt.Errorf("%s is required under profile %s: the deployment launcher must assign the instance identity", EnvInstanceID, policy.ProfilePi)
 	}
 	if c.ProjectID == "" {
 		return fmt.Errorf("%s is required under profile %s: the deployment launcher must assign the project identity", EnvProjectID, policy.ProfilePi)
+	}
+	return nil
+}
+
+// applyStateDirPrivacy enforces the pi profile's state-directory privacy:
+// the directory is instance-private state (job ownership, session handles
+// and captured output all live here), so a group- or world-bit would let
+// another local account read or tamper with them. The launcher creates the
+// directory 0700; refuse a wider one instead of serving from it, and create
+// a missing one 0700 so the invariant holds before the first job.
+// POSIX-only for the same reason as the manifest permission check
+// (internal/policy): Windows derives the mode from the read-only bit alone,
+// so the check cannot say anything meaningful there.
+func applyStateDirPrivacy(c *Config) error {
+	info, err := os.Stat(c.StateDir)
+	if err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("%s %q is not a directory", EnvStateDir, c.StateDir)
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+			return fmt.Errorf("%s %q is group- or world-accessible (%s); keep the instance state directory private (0700)", EnvStateDir, c.StateDir, info.Mode().Perm())
+		}
+		return nil
+	}
+	if !os.IsNotExist(err) {
+		return fmt.Errorf("stat %s %q: %w", EnvStateDir, c.StateDir, err)
+	}
+	if err := os.MkdirAll(c.StateDir, 0o700); err != nil {
+		return fmt.Errorf("create %s %q: %w", EnvStateDir, c.StateDir, err)
 	}
 	return nil
 }

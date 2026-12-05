@@ -9,7 +9,9 @@ import (
 
 func TestWaitForCancelFiresOnSentinel(t *testing.T) {
 	dir := t.TempDir()
-	cancel, stop := waitForCancel(dir)
+	// The middle return value is the POSIX-only external-termination channel
+	// (systemd never signals a Windows unit), so the tests have no use for it.
+	cancel, _, stop := waitForCancel(dir)
 	defer stop()
 
 	select {
@@ -34,7 +36,7 @@ func TestWaitForCancelFiresOnSentinel(t *testing.T) {
 // cleanly when no cancel ever arrives.
 func TestWaitForCancelStopWithoutSentinel(t *testing.T) {
 	dir := t.TempDir()
-	cancel, stop := waitForCancel(dir)
+	cancel, _, stop := waitForCancel(dir)
 	stop()
 	// The channel must not have been closed by stop (no cancel was requested).
 	select {

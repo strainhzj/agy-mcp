@@ -30,7 +30,7 @@ import (
 // path Run returns without writing the exit-code sentinel, so the manager's
 // restore classifies the job as interrupted; without that skip the sentinel
 // would pre-empt the restore classification.
-func waitForCancel(jobDir string) (cancel <-chan struct{}, external <-chan struct{}, stop func()) {
+func waitForCancel(jobDir string) (cancel, external <-chan struct{}, stop func()) {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM)
 	cancelCh := make(chan struct{})

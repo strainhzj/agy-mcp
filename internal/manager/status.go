@@ -161,10 +161,17 @@ type Status struct {
 	ActionDenied   bool
 	ConversationID string
 	// Model is the model id agy-mcp resolved for this run and persisted to meta:
-	// the request's model, or AGY_MCP_DEFAULT_MODEL when none was given, reduced to
-	// the id column (see modelID). Empty when neither was set, meaning the server
-	// pinned no model and agy ran on its own default (which this build cannot name).
+	// the request's model, the AGY_MCP_DEFAULT_MODEL fallback, or the model the
+	// configured decision service selected (AGY_MCP_MODEL_DECISION), all
+	// reduced to the id column (see modelID). Empty when none was set, meaning
+	// the server pinned no model and agy ran on its own default (which this
+	// build cannot name).
 	Model string
+	// Decision records how model-decision routing chose that model: the
+	// decision identity for audit, and Degraded, the reason the
+	// recommendation was not used, when the run fell back (see
+	// jobstore.DecisionRecord). Nil when the run never consulted the service.
+	Decision *jobstore.DecisionRecord
 	// Partial marks a Result this build cannot vouch for as the complete final
 	// answer. It follows from where the text came from, not from State:
 	//
@@ -275,6 +282,7 @@ func (m *Manager) status(id string) (Status, error) {
 		Elapsed:        time.Since(meta.StartedAt),
 		ConversationID: meta.ConversationID,
 		Model:          meta.Model,
+		Decision:       meta.Decision,
 	}
 	// The progress file is what makes a running job's conversation id readable:
 	// the supervisor records it as soon as agy's init event names the

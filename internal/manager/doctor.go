@@ -30,6 +30,7 @@ const (
 	checkPolicyName       = "policy"
 	checkJobsName         = "jobs"
 	checkADCEnvName       = "ADC sign-in env"
+	checkDecisionName     = "model decision"
 )
 
 // agy's own environment variables, read here only to spot setups that will not
@@ -121,6 +122,7 @@ func (m *Manager) Doctor(ctx context.Context) DoctorReport {
 		m.checkStateDir(),
 		m.checkConfigSources(),
 		m.checkPolicy(),
+		m.checkDecision(ctx),
 		m.checkStaleJobs(),
 	}}
 }
@@ -299,6 +301,28 @@ func nearestExistingDir(dir string) (string, error) {
 		}
 		dir = parent
 	}
+}
+
+// checkDecision reports the model-decision routing configuration and probes
+// the endpoint with its read-only policy inspection when routing is enabled.
+// A decision-enabled instance whose endpoint or policy cannot be reached will
+// either degrade every start or refuse them (AGY_MCP_MODEL_DECISION_ON_FAILURE),
+// so that is a FAIL; an off routing is a PASS that names the knobs. The probe
+// is inspect_policy, not decide: a probe decide would archive a decision per
+// doctor run for no information the read-only inspection does not give.
+func (m *Manager) checkDecision(ctx context.Context) CheckResult {
+	d := m.cfg.Decision
+	if !d.Enabled() {
+		return CheckResult{checkDecisionName, CheckPass, fmt.Sprintf("off (%s=%s); runs use the caller's model or %s directly", config.EnvModelDecision, d.Mode, config.EnvDefaultModel)}
+	}
+	if m.decisionClient == nil {
+		return CheckResult{checkDecisionName, CheckFail, "enabled but no client was built"}
+	}
+	cat, err := m.decisionClient.InspectPolicy(ctx)
+	if err != nil {
+		return CheckResult{checkDecisionName, CheckFail, fmt.Sprintf("policy %s unreachable: %v (starts will %s)", d.PolicyID, err, map[bool]string{true: "be refused", false: "degrade"}[d.RefuseOnFailure()])}
+	}
+	return CheckResult{checkDecisionName, CheckPass, fmt.Sprintf("mode %s, failure %s, task %s; policy %s %s (%d candidate(s))", d.Mode, d.OnFailure, d.Task, cat.PolicyID, cat.Label, len(cat.Candidates))}
 }
 
 // checkConfigSources names where each effective setting came from (an env var or

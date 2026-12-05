@@ -8,6 +8,7 @@ package config
 import (
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -99,7 +100,66 @@ const (
 	// default) passes no --mode at all; a non-empty value must be on the
 	// measured-mode whitelist or the start is refused.
 	EnvFixedMode = "AGY_MCP_FIXED_MODE"
+
+	// EnvModelDecision selects whether and how model selection consults the
+	// decision service: off (default, upstream behavior), suggest (the
+	// decision fills only an omitted model; a caller-pinned model wins) or
+	// enforce (the decision always runs and may override the caller's model,
+	// which becomes its first preference).
+	EnvModelDecision = "AGY_MCP_MODEL_DECISION"
+	// EnvModelDecisionOnFailure sets what a failed or unusable decision means:
+	// degraded (default) falls back to the pre-decision model and records why
+	// on the job, refuse fails the start.
+	EnvModelDecisionOnFailure = "AGY_MCP_MODEL_DECISION_ON_FAILURE"
+	// EnvDecisionEndpoint is the decision-service MCP endpoint (streamable
+	// HTTP URL). Required when model decision is enabled.
+	EnvDecisionEndpoint = "AGY_MCP_DECISION_ENDPOINT"
+	// EnvDecisionTokenFile names a file whose trimmed contents are the bearer
+	// token sent to the endpoint. The file is read per call, so rotation does
+	// not need a restart. Optional: an endpoint without one sends no
+	// Authorization header.
+	EnvDecisionTokenFile = "AGY_MCP_DECISION_TOKEN_FILE"
+	// EnvDecisionPolicyID is the policy every decide runs under; the service
+	// has no default policy, so this is only optional in the sense that it
+	// defaults to DefaultDecisionPolicyID.
+	EnvDecisionPolicyID = "AGY_MCP_DECISION_POLICY_ID"
+	// EnvDecisionScenario is the scenario id to decide in.
+	EnvDecisionScenario = "AGY_MCP_DECISION_SCENARIO"
+	// EnvDecisionTask is the task value sent on every decide; it gates which
+	// catalog candidates are eligible.
+	EnvDecisionTask = "AGY_MCP_DECISION_TASK"
+	// EnvDecisionTimeout bounds each HTTP request of a decide exchange.
+	EnvDecisionTimeout = "AGY_MCP_DECISION_TIMEOUT"
 )
+
+// Decision modes and failure semantics (the values AGY_MCP_MODEL_DECISION
+// and AGY_MCP_MODEL_DECISION_ON_FAILURE accept).
+const (
+	DecisionModeOff     = "off"
+	DecisionModeSuggest = "suggest"
+	DecisionModeEnforce = "enforce"
+
+	DecisionOnFailureDegraded = "degraded"
+	DecisionOnFailureRefuse   = "refuse"
+)
+
+// Defaults for the model decision settings. The policy id names the
+// agy-dedicated policy (model ids are agy model ids, so recommendations are
+// directly runnable); see plans/model-decision-routing-plan.md for why a
+// dedicated policy exists alongside subscription-first.
+const (
+	DefaultDecisionPolicyID = "agy-model-selection"
+	DefaultDecisionScenario = "model_selection"
+	DefaultDecisionTask     = "execute"
+	DefaultDecisionTimeout  = 5 * time.Second
+)
+
+// decisionTasks is the closed set EnvDecisionTask accepts; it mirrors the
+// scenario input schema's task enum.
+var decisionTasks = map[string]bool{
+	"plan": true, "review_code": true, "review_plan": true,
+	"execute": true, "investigate": true,
+}
 
 // DefaultSyncWaitCap is the built-in inline-wait ceiling: below the ~120s
 // per-call timeout common MCP clients impose, so the still-running result
@@ -220,6 +280,93 @@ func splitList(name, raw string) ([]string, error) {
 		out = append(out, part)
 	}
 	return out, nil
+}
+
+// DecisionConfig is the resolved model-decision routing configuration (see
+// the Env constants above). The zero value is disabled upstream behavior.
+type DecisionConfig struct {
+	Mode      string // off | suggest | enforce
+	OnFailure string // degraded | refuse
+	Endpoint  string // decision-service MCP endpoint URL
+	TokenFile string // bearer-token file, read per call; empty sends no header
+	PolicyID  string
+	Scenario  string
+	Task      string
+	Timeout   time.Duration
+}
+
+// Enabled reports whether runs consult the decision service.
+func (d DecisionConfig) Enabled() bool {
+	return d.Mode == DecisionModeSuggest || d.Mode == DecisionModeEnforce
+}
+
+// RefuseOnFailure reports whether an unusable decision fails the start
+// rather than falling back to the pre-decision model.
+func (d DecisionConfig) RefuseOnFailure() bool {
+	return d.OnFailure == DecisionOnFailureRefuse
+}
+
+// resolveDecisionConfig populates c.Decision from the environment. Like the
+// quota settings, an explicit setting is a claim about one specific endpoint,
+// so a bad value refuses the startup instead of silently changing which runs
+// consult which policy.
+func resolveDecisionConfig(c *Config) error {
+	d := &c.Decision
+	d.Mode = os.Getenv(EnvModelDecision)
+	if d.Mode == "" {
+		d.Mode = DecisionModeOff
+	}
+	switch d.Mode {
+	case DecisionModeOff, DecisionModeSuggest, DecisionModeEnforce:
+	default:
+		return fmt.Errorf("%s %q: want %q, %q or %q", EnvModelDecision, d.Mode, DecisionModeOff, DecisionModeSuggest, DecisionModeEnforce)
+	}
+	d.OnFailure = os.Getenv(EnvModelDecisionOnFailure)
+	if d.OnFailure == "" {
+		d.OnFailure = DecisionOnFailureDegraded
+	}
+	switch d.OnFailure {
+	case DecisionOnFailureDegraded, DecisionOnFailureRefuse:
+	default:
+		return fmt.Errorf("%s %q: want %q or %q", EnvModelDecisionOnFailure, d.OnFailure, DecisionOnFailureDegraded, DecisionOnFailureRefuse)
+	}
+	if !d.Enabled() {
+		return nil
+	}
+	d.Endpoint = os.Getenv(EnvDecisionEndpoint)
+	if d.Endpoint == "" {
+		return fmt.Errorf("%s=%s requires %s", EnvModelDecision, d.Mode, EnvDecisionEndpoint)
+	}
+	u, err := url.Parse(d.Endpoint)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("%s %q: want an http(s) URL", EnvDecisionEndpoint, d.Endpoint)
+	}
+	d.TokenFile = os.Getenv(EnvDecisionTokenFile)
+	d.PolicyID = os.Getenv(EnvDecisionPolicyID)
+	if d.PolicyID == "" {
+		d.PolicyID = DefaultDecisionPolicyID
+	}
+	d.Scenario = os.Getenv(EnvDecisionScenario)
+	if d.Scenario == "" {
+		d.Scenario = DefaultDecisionScenario
+	}
+	d.Task = os.Getenv(EnvDecisionTask)
+	if d.Task == "" {
+		d.Task = DefaultDecisionTask
+	}
+	if !decisionTasks[d.Task] {
+		return fmt.Errorf("%s %q: unknown task (the scenario accepts plan, review_code, review_plan, execute, investigate)", EnvDecisionTask, d.Task)
+	}
+	if raw := os.Getenv(EnvDecisionTimeout); raw != "" {
+		v, err := time.ParseDuration(raw)
+		if err != nil || v <= 0 {
+			return fmt.Errorf("%s %q: want a positive duration", EnvDecisionTimeout, raw)
+		}
+		d.Timeout = v
+	} else {
+		d.Timeout = DefaultDecisionTimeout
+	}
+	return nil
 }
 
 // profileRule is one pi-profile variable requirement: under the profile the

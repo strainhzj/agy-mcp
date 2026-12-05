@@ -48,7 +48,13 @@ type requestKeyFields struct {
 //
 // StartRequest.Priority is deliberately not hashed: it does not change what agy
 // runs, and a retry that flips it must replay the existing job, not be refused as
-// a different request.
+// a different request. The same reasoning governs model-decision routing: the
+// Model field hashes modelForKey, the caller-visible model normalizeRequest
+// snapshotted before the decision could replace req.Model, so a re-decided model
+// on a retry replays the same job instead of being refused as a different
+// normalized request (findIdempotentJob). It also keeps the encoding stable:
+// with routing off, modelForKey equals Model, and keys this build produces are
+// byte-identical to a pre-routing build's.
 //
 // It returns "" if encoding fails, which these field types cannot cause; a job
 // stored with an empty key is compared by args, and a retry whose key came out
@@ -61,7 +67,7 @@ func requestKey(req StartRequest) string {
 	b, err := json.Marshal(requestKeyFields{
 		Cwd:              req.Cwd,
 		Prompt:           req.Prompt,
-		Model:            req.Model,
+		Model:            req.modelForKey(),
 		Effort:           req.Effort,
 		Mode:             req.Mode,
 		Agent:            req.Agent,
@@ -78,6 +84,18 @@ func requestKey(req StartRequest) string {
 	}
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+// modelForKey is the model identity requestKey hashes: the caller-visible
+// model normalizeRequest snapshotted into keyModel, not req.Model, which
+// model-decision routing may have replaced with the policy's pick. A nil
+// keyModel means the request never went through normalizeRequest (a test
+// literal), and falls back to Model so the encoding is unchanged there.
+func (r StartRequest) modelForKey() string {
+	if r.keyModel != nil {
+		return *r.keyModel
+	}
+	return r.Model
 }
 
 // sameRequest reports whether a persisted job was created by the same normalized

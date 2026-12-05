@@ -98,6 +98,12 @@ type Config struct {
 	// Policy is the resolved deployment policy (see internal/policy and
 	// policy.go in this package). The zero value keeps upstream behavior.
 	Policy policy.Policy
+
+	// Decision is the resolved model-decision routing configuration (see
+	// policy.go in this package). The zero value keeps upstream behavior:
+	// runs resolve to the caller's model or DefaultModel and never consult
+	// the decision service.
+	Decision DecisionConfig
 	// ProjectID and InstanceID are deployment-assigned identities (AGY_MCP_PROJECT_ID,
 	// AGY_MCP_INSTANCE_ID). They are empty unless a protected deployment set
 	// them, and they never come from a tool call: a protected instance stamps
@@ -163,6 +169,14 @@ func Resolve() (Config, error) {
 	// any job can run under a half-protected server. See policy.go in this
 	// package for the variables and the profile requirements.
 	if err := resolvePolicy(&c); err != nil {
+		return Config{}, err
+	}
+
+	// Model-decision routing fails fast like the policy: an enabled decision
+	// with a broken endpoint or task value would otherwise surface only on
+	// the first job, and a disabled one must never carry a half-parsed
+	// setting. See policy.go in this package.
+	if err := resolveDecisionConfig(&c); err != nil {
 		return Config{}, err
 	}
 

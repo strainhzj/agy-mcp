@@ -21,6 +21,7 @@ import (
 
 	"github.com/tphakala/agy-mcp/v2/internal/agyver"
 	"github.com/tphakala/agy-mcp/v2/internal/config"
+	"github.com/tphakala/agy-mcp/v2/internal/decision"
 	"github.com/tphakala/agy-mcp/v2/internal/jobstore"
 	"github.com/tphakala/agy-mcp/v2/internal/policy"
 	"github.com/tphakala/agy-mcp/v2/internal/proc"
@@ -88,6 +89,16 @@ type Manager struct {
 	// unbounded concurrency on agy spawns through the cheap tools. Nil keeps
 	// upstream behavior; set in New under a protected policy only.
 	probeGate chan struct{}
+
+	// decision is the model-selection routing state (see modeldecision.go):
+	// the client exists only when AGY_MCP_MODEL_DECISION enables routing, and
+	// decisionCatalog caches the policy's inspect_policy answer that feeds
+	// input building. decisionMu guards the catalog; now() provides the clock
+	// for its TTL so tests stay deterministic.
+	decisionClient       *decision.Client
+	decisionMu           sync.Mutex
+	decisionCatalog      *decision.PolicyCatalog
+	decisionCatalogUntil time.Time
 }
 
 // New constructs a Manager.
@@ -128,6 +139,12 @@ func New(c config.Config) *Manager {
 	m.readUsage = func(ctx context.Context) ([]byte, error) {
 		return m.runJSONProbe(ctx, "/"+usageCommandName, usageProbeArgs(), "", true, usageProbeTimeout, usageProbeKillGrace)
 	}
+	// Model-decision routing: the client exists only when enabled, so an off
+	// deployment never holds an endpoint URL or a token-file path (see
+	// modeldecision.go).
+	if c.Decision.Enabled() {
+		m.decisionClient = decision.NewClient(c.Decision.Endpoint, c.Decision.TokenFile, c.Decision.Scenario, c.Decision.PolicyID, c.Decision.Timeout)
+	}
 	return m
 }
 
@@ -156,6 +173,22 @@ type StartRequest struct {
 	// enters the args, the gate key or the persisted meta, which is why it
 	// stays unexported.
 	sessionHandle string
+
+	// keyModel pins the caller-visible model (explicit value or the server
+	// default, reduced by modelID) for requestKey, snapshotted by
+	// normalizeRequest before applyModelDecision can replace req.Model: a
+	// decision that picks another model must not change the run's identity,
+	// or an idempotency retry that re-decides under moved quota materials
+	// would be refused as a different normalized request (see requestKey and
+	// modelForKey). Like sessionHandle it is control-plane state: requestKey
+	// reads it, the agy args never do. nil means a request built without
+	// normalize (test literals), and requestKey falls back to Model there.
+	keyModel *string
+
+	// decision records the model-selection outcome for meta.json and status
+	// (nil when model-decision routing is off or never ran); see
+	// jobstore.DecisionRecord.
+	decision *jobstore.DecisionRecord
 }
 
 // Job is the handle returned to callers.
@@ -690,6 +723,7 @@ func (m *Manager) normalizeRequest(req StartRequest) (StartRequest, error) {
 		}
 		req.Cwd = normalized
 	}
+	explicitModel := req.Model != ""
 	if req.Model == "" {
 		req.Model = m.cfg.DefaultModel
 	}
@@ -697,6 +731,19 @@ func (m *Manager) normalizeRequest(req StartRequest) (StartRequest, error) {
 	// fallback above so it covers a configured AGY_MCP_DEFAULT_MODEL too, and
 	// before anything below reads req.Model (the args, the request key, meta).
 	req.Model = modelID(req.Model)
+	// Snapshot the caller-visible model for requestKey before model-decision
+	// routing below can replace req.Model (see StartRequest.keyModel).
+	km := req.Model
+	req.keyModel = &km
+	// Model-decision routing (AGY_MCP_MODEL_DECISION): consult the configured
+	// policy and pick the model under the configured failure semantics. Runs
+	// inside normalize so CheckRunOptions and everything downstream (args,
+	// quota, meta, status) sees the model that will actually run; a
+	// refuse-mode failure is a start refusal.
+	req, err := m.applyModelDecision(req, explicitModel)
+	if err != nil {
+		return StartRequest{}, err
+	}
 	if req.Timeout <= 0 {
 		req.Timeout = m.cfg.DefaultTimeout
 	}
@@ -885,6 +932,7 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 		StartedAt:      time.Now().UTC(),
 		BootID:         readBootID(),
 		Timeout:        req.Timeout,
+		Decision:       req.decision,
 	}
 	if req.IdempotencyKey != "" {
 		meta.RequestKey = requestKey(req)

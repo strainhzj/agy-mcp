@@ -23,7 +23,7 @@ import (
 // here rather than in the tool description avoids restating the schema in prose.
 type runInput struct {
 	Prompt         string   `json:"prompt" jsonschema:"the complete task for the delegated agent: what to do, the context needed to do it, and the output wanted back; the agent cannot see this conversation, so the prompt must stand alone. It is sent to agy literally, so a leading slash-command or skill name (a prompt starting with /) is treated as text, not expanded"`
-	Model          string   `json:"model,omitempty" jsonschema:"agy model id, e.g. gemini-3.1-pro-high; omit to use the server's default model, or agy's own default when the server sets none. Call list_models for the accepted values and pass one from its models field, not a display label from model_details, because agy rejects a display label whenever effort is also set. Not every id accepts every effort either, and some accept none, so omit effort unless you need a specific one"`
+	Model          string   `json:"model,omitempty" jsonschema:"agy model id, e.g. gemini-3.1-pro-high; omit to use the server's default model, or agy's own default when the server sets none. When the server routes model selection through the decision service (AGY_MCP_MODEL_DECISION), an omitted model is decided by that policy, and in enforce mode even an explicit model can be overridden (it becomes the decision's first preference). Call list_models for the accepted values and pass one from its models field, not a display label from model_details, because agy rejects a display label whenever effort is also set. Not every id accepts every effort either, and some accept none, so omit effort unless you need a specific one"`
 	Effort         string   `json:"effort,omitempty" jsonschema:"reasoning effort for this run (agy --effort): low, medium, high or xhigh. xhigh needs a model that offers it, such as gemini-4-hydrogen (agy 1.5.8 and later, per agy's changelog). Omit to use agy's default"`
 	Mode           string   `json:"mode,omitempty" jsonschema:"agy agent execution mode for this run (agy --mode). The only accepted value is accept-edits; plan is refused with an error, because agy ignores --mode plan when slash command expansion is disabled and agy-mcp disables it on every run so prompts stay literal. Every run skips agy's permission prompts; under that, in a measured run on agy 1.4.8, accept-edits behaved the same as passing no mode. Omit to use agy's default mode, which from agy 1.5.7 is Auto wherever Auto mode is available (agy's changelog)"`
 	Agent          string   `json:"agent,omitempty" jsonschema:"name of a specific agy agent to run for this session (agy --agent); omit to use agy's default agent; list_agents with the same cwd lists the accepted names, including the repository's project agents. On agy 1.3.4 and later an unknown name fails the run with failure_reason agy_error and an error listing the available agents; older agy runs its default agent instead (agy changelog 1.3.4)"`
@@ -273,7 +273,9 @@ type statusOutput struct {
 	ConversationID string `json:"conversation_id,omitempty" jsonschema:"conversation this run belongs to; pass it back as conversation_id to continue the thread (a managed-only protected server returns its own opaque continuation handle here). Empty until agy names a fresh run's conversation, which takes about a second, so agy_status, agy_wait and agy_run_sync all report none when asked inside that window; ask again once the run is under way"`
 	// Model echoes the resolved model so a caller can see which one actually ran;
 	// see manager.Status.Model.
-	Model string `json:"model,omitempty" jsonschema:"the model id agy-mcp resolved for this run and passed to agy: the model you set, or AGY_MCP_DEFAULT_MODEL, reduced to the id column. Absent when the server pinned no model and agy ran on its own default"`
+	Model string `json:"model,omitempty" jsonschema:"the model id agy-mcp resolved for this run and passed to agy: the model you set, or AGY_MCP_DEFAULT_MODEL, or the model the server's model-selection decision picked (AGY_MCP_MODEL_DECISION), reduced to the id column. Absent when the server pinned no model and agy ran on its own default"`
+	// Decision carries the model-selection audit trail; see decisionOutput.
+	Decision *decisionOutput `json:"decision,omitempty" jsonschema:"how this run's model was chosen when the server routes model selection through the decision service (AGY_MCP_MODEL_DECISION): the decision and policy identity, the selected model, and degraded with the fallback reason when no recommendation was used. Absent when routing is off"`
 	// Partial marks a result that is not a verified final answer; see
 	// manager.Status.Partial.
 	Partial bool `json:"partial,omitempty" jsonschema:"true when result is not the verified final answer, so treat it as incomplete. It follows from provenance: streamed fallback text is partial; a non-schema SUCCESS response is complete unless agy marked it with a finished_reason (agy 1.4.11+, its statement that the turn ended early) or non-empty denied_actions (refused tool actions under its permission policy); for a json_schema run only SUCCESS structured_output is complete (likewise unless agy marked it with a finished_reason or non-empty denied_actions), while response retained because structured_output is missing is diagnostic and partial. An authoritative result stays complete even if the process is then cancelled or killed, with two exceptions that make even an authoritative SUCCESS result partial: a clean exit (or a job recovered from agy's result after its supervisor died) whose stderr shows agy ended the run early (it killed outstanding background tasks, or its own --print-timeout expired mid-turn) or whose payload carries a finished_reason of print_timeout or non-empty denied_actions, and a timed-out run whose stderr shows agy's own --print-timeout had already expired"`
@@ -286,6 +288,22 @@ type statusOutput struct {
 	// notification because Claude Code never surfaces notifications to the model.
 	Quota    *quotaSummaryOutput `json:"quota,omitempty" jsonschema:"agy quota per group as the server last read it (see agy_usage). Absent when the server has no recent reading; it never waits on agy to produce one"`
 	StepType string              `json:"step_type,omitempty" jsonschema:"what agy is doing right now (for example agent_response or a tool call); a hint that lags by up to one poll. A terminal job keeps the last step it recorded rather than clearing it, so read it as live progress only while state is running"`
+}
+
+// decisionOutput mirrors jobstore.DecisionRecord on the agy_status /
+// agy_run_sync / agy_wait wire: how model-decision routing chose the run's
+// model, and why a run fell back. Declared here rather than reusing the
+// jobstore type so the tool schema owns its own field documentation.
+type decisionOutput struct {
+	Mode             string `json:"mode" jsonschema:"the AGY_MCP_MODEL_DECISION mode in force when the run started: suggest (the decision fills only an omitted model) or enforce (the decision may override the caller's model, which becomes its first preference)"`
+	DecisionID       string `json:"decision_id,omitempty" jsonschema:"the service's id for this decision; quote it when reporting or auditing a model-selection question"`
+	PolicyID         string `json:"policy_id,omitempty" jsonschema:"the policy the decision ran under"`
+	PolicyHash       string `json:"policy_hash,omitempty" jsonschema:"the exact policy revision that decided, so an audit can reproduce the selection"`
+	PolicyLabel      string `json:"policy_label,omitempty" jsonschema:"human-readable policy revision label"`
+	Model            string `json:"model,omitempty" jsonschema:"the model the decision selected, which this run's model field carries"`
+	Channel          string `json:"channel,omitempty" jsonschema:"the policy's channel the selected model was routed through (decision-service bookkeeping, not an agy concept)"`
+	RecommendedModel string `json:"recommended_model,omitempty" jsonschema:"the unfiltered top recommendation; differs from model when the server's model whitelist overrode it"`
+	Degraded         string `json:"degraded,omitempty" jsonschema:"set when the run fell back instead of using a decision output: a failure (endpoint unreachable, timeout, unusable answer, no ranked model within the whitelist) or, in suggest mode, that the caller's explicit model was kept"`
 }
 
 // usageOutput mirrors agy's usage object on the wire. It is declared here rather
@@ -328,6 +346,19 @@ func toStatusOutput(st manager.Status) statusOutput {
 		Partial:        st.Partial,
 		NumTurns:       st.NumTurns,
 		StepType:       st.StepType,
+	}
+	if d := st.Decision; d != nil {
+		out.Decision = &decisionOutput{
+			Mode:             d.Mode,
+			DecisionID:       d.DecisionID,
+			PolicyID:         d.PolicyID,
+			PolicyHash:       d.PolicyHash,
+			PolicyLabel:      d.PolicyLabel,
+			Model:            d.Model,
+			Channel:          d.Channel,
+			RecommendedModel: d.Recommended,
+			Degraded:         d.Degraded,
+		}
 	}
 	if u := st.Usage; u != nil {
 		out.Usage = &usageOutput{

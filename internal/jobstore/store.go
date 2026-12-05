@@ -40,6 +40,32 @@ type Meta struct {
 	StartTimeTicks uint64        `json:"start_time_ticks,omitempty"` // supervisor start time (Linux /proc ticks, Windows FILETIME); 0 = unknown
 	BootID         string        `json:"boot_id"`
 	Timeout        time.Duration `json:"timeout,omitempty"`
+	// Decision records how the run's model was chosen when model-decision
+	// routing is enabled (AGY_MCP_MODEL_DECISION): the decision identity for
+	// audit, and degraded, the reason the recommendation was not used, when
+	// the run fell back. Nil means the run never consulted the service.
+	Decision *DecisionRecord `json:"decision,omitempty"`
+}
+
+// DecisionRecord is the audit trail of one model-selection decision (or its
+// fallback). It is plain data on purpose: jobstore owns the on-disk shape,
+// not the decision client.
+type DecisionRecord struct {
+	Mode        string `json:"mode"` // suggest | enforce
+	DecisionID  string `json:"decision_id,omitempty"`
+	PolicyID    string `json:"policy_id,omitempty"`
+	PolicyHash  string `json:"policy_hash,omitempty"`
+	PolicyLabel string `json:"policy_label,omitempty"`
+	// Model and Channel are the selected pair; Model is what the run's --model
+	// carries. Recommended is the unfiltered top recommendation, kept when the
+	// whitelist overrode it.
+	Model       string `json:"model,omitempty"`
+	Channel     string `json:"channel,omitempty"`
+	Recommended string `json:"recommended,omitempty"`
+	// Degraded is empty when the decision output was used as-is; otherwise it
+	// says why the run fell back (an unreachable service, an unusable answer,
+	// or a suggest run whose explicit model made the decision moot).
+	Degraded string `json:"degraded,omitempty"`
 }
 
 // Exit-code sentinels the supervisor writes to the exit_code file and the

@@ -444,7 +444,7 @@ type agentsOutput struct {
 }
 
 type agentsInput struct {
-	Cwd string `json:"cwd,omitempty" jsonschema:"absolute path of the directory you will pass to agy_run as cwd. The listing then also includes that repository's project agents (its .agents/agents/, or the repository root's when cwd is a subdirectory of a git repository), which agy lists only for a workspace, so cwd is passed to agy as one (--add-dir). project_rules and dirs are not inputs here, so agents from extra dirs are not listed. A relative path is resolved against the server's working directory, so pass an absolute one. Symlinks are resolved. A directory that does not exist is an error. Omit to list what agy lists from the server's own directory, without project agents"`
+	Cwd string `json:"cwd,omitempty" jsonschema:"absolute path of the directory you will pass to agy_run as cwd. The listing then also includes that repository's project agents (its .agents/agents/, or the repository root's when cwd is a subdirectory of a git repository), which agy lists only for a workspace, so cwd is passed to agy as one (--add-dir). project_rules and dirs are not inputs here, so agents from extra dirs are not listed. A relative path is resolved against the server's working directory, so pass an absolute one; the protected profile refuses a relative path outright. Symlinks are resolved. A directory that does not exist is an error. Omit to list what agy lists from the server's own directory, without project agents"`
 }
 
 type sessionsInput struct {
@@ -517,7 +517,7 @@ func protectedServerInstructions(pol policy.Policy) string {
 		b.WriteString(`- Runs are single-turn. conversation_id, continue_latest and list_sessions are unavailable; to follow up, start a new run and restate the context you need, quoting whatever part of an earlier result matters.
 `)
 	}
-	b.WriteString(`- json_schema is refused; describe the expected output shape in the prompt instead.
+	b.WriteString(`- json_schema is refused; describe the expected output shape in the prompt instead. The mode parameter is refused the same way: whether agy runs with a --mode flag is this server's decision alone.
 - Every run executes with agy's sandbox enabled, and the workspace itself is read-only: treat a result as analysis to read, never as file changes already made.
 - agy_run starts a run and returns a job_id; agy_wait blocks for it and agy_status takes one non-blocking look. If a call outlives its wait, the job keeps running under the returned job_id: wait or poll, never re-send the prompt.
 - When a transport failure could make it ambiguous whether a run started, supply idempotency_key and reuse that same key on the retry. A replay is honored only against the same project snapshot version: after the workspace is redeployed, old keys are refused and the request must go out as a new run.

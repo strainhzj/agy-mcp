@@ -176,4 +176,7 @@ func TestProtectedInstructionsNameModeRefusal(t *testing.T) {
 	if !strings.Contains(instr, "json_schema") {
 		t.Fatalf("instructions lack the json_schema note:\n%s", instr)
 	}
+	if !strings.Contains(instr, "mode") {
+		t.Fatalf("instructions lack the mode note:\n%s", instr)
+	}
 }

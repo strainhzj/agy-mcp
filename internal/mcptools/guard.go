@@ -144,6 +144,29 @@ func (s *sessionRecorder) WriteHeader(code int) {
 	s.ResponseWriter.WriteHeader(code)
 }
 
+// Write and Flush keep the recorder transparent: the Streamable HTTP handler
+// sets the session header and then writes the (possibly SSE) body, usually
+// through an http.ResponseController Flush per event, and a recorder that
+// only overrode WriteHeader would both miss ids assigned without an explicit
+// WriteHeader and break the SDK's flushing. Unwrap keeps that controller
+// working through the wrapper.
+func (s *sessionRecorder) Write(p []byte) (int, error) {
+	if s.sessionID == "" {
+		if id := s.Header().Get(mcpSessionHeader); id != "" {
+			s.sessionID = id
+		}
+	}
+	return s.ResponseWriter.Write(p)
+}
+
+func (s *sessionRecorder) Flush() {
+	if f, ok := s.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (s *sessionRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
 // admitSession gates new sessions on the cap and reports what the handler
 // must do next. The two returns are deliberately separate, because a nil
 // recorder means two very different things:

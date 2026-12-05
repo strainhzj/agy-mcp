@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strings"
 )
 
 // ManifestSchemaVersion is the only project-manifest contract version this
@@ -118,9 +119,20 @@ func LoadProjectManifest(path string) (ProjectManifest, error) {
 	if err != nil {
 		return ProjectManifest{}, fmt.Errorf("project manifest %s is not a strict JSON object: %w", path, err)
 	}
+	known := make(map[string]bool, len(manifestFields))
 	for _, name := range manifestFields {
+		known[name] = true
 		if _, ok := fields[name]; !ok {
 			return ProjectManifest{}, fmt.Errorf("project manifest %s is missing the required field %q", path, name)
+		}
+	}
+	// decodeStrictObject cannot know the schema, so unknown-field rejection
+	// lives here: a typo'd field name would otherwise load as if it were the
+	// intended one (encoding/json silently drops unknown keys), defeating the
+	// deployment-owned file the startup gate is meant to verify.
+	for name := range fields {
+		if !known[name] {
+			return ProjectManifest{}, fmt.Errorf("project manifest %s has unknown field %q; the schema allows only: %s", path, name, strings.Join(manifestFields, ", "))
 		}
 	}
 	var m ProjectManifest

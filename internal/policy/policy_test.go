@@ -3,6 +3,7 @@ package policy
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -330,10 +331,12 @@ func TestCheckExtraDirs(t *testing.T) {
 		}
 	})
 	t.Run("rootRelative shape refused", func(t *testing.T) {
-		// rootRelative is the guard for drive-rooted shapes; on POSIX it is
-		// unreachable, so this case only runs where the shape is expressible.
-		if !filepath.IsAbs("/x") && !strings.ContainsAny("/x", ":") {
-			t.Skip("platform has no rootRelative shapes")
+		// rootRelative is the guard for drive-rooted shapes. The shape `\x` is
+		// only drive-rooted on Windows; on POSIX removing the guard is masked
+		// by ENOENT (the path does not exist), so the pinning assertion only
+		// means anything there.
+		if runtime.GOOS != "windows" {
+			t.Skip("drive-rooted shapes are only expressible on Windows")
 		}
 		if _, err := p.CheckExtraDirs(cwd, []string{`\x`}); err == nil {
 			t.Fatal("root-relative dirs entry accepted")

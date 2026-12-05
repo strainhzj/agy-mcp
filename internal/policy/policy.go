@@ -523,6 +523,26 @@ func (p Policy) checkWorkerPath(raw string) (string, error) {
 	return p.workerViewPath(resolved)
 }
 
+// HostPathForWorkerView maps a worker-view path (/workspace/...) back onto
+// the host snapshot path it names, for control-plane probes (doctor,
+// list_models, list_agents) that exec with a directory this process must be
+// able to stat. It is the read-side inverse of CheckDir's write-back and
+// refuses anything CheckDir would refuse.
+func (p Policy) HostPathForWorkerView(raw string) (string, error) {
+	host, ok := p.mapWorkerPath(raw)
+	if !ok {
+		return "", fmt.Errorf("%q is not inside the worker mount %s", raw, p.WorkerMount)
+	}
+	resolved, err := resolveExistingDir(host)
+	if err != nil {
+		return "", fmt.Errorf("resolve %q: %w", raw, err)
+	}
+	if !p.containedInSnapshot(resolved) {
+		return "", fmt.Errorf("%q resolves outside the project snapshot this server serves", raw)
+	}
+	return host, nil
+}
+
 // mapWorkerPath maps a worker-view path onto the host path it names. It
 // returns false for anything that is not the mount itself or a path segment
 // under it, so an adjacent prefix like "/workspace-evil" is refused rather

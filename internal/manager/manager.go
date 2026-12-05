@@ -160,7 +160,14 @@ type StartRequest struct {
 
 // Job is the handle returned to callers.
 type Job struct {
-	ID             string
+	ID string
+	// ConversationID is the caller-visible conversation identifier, which the
+	// session policy governs: managed-only carries the opaque handle (never
+	// the native agy id; a continuation echoes the handle it sent, a fresh run
+	// is empty until its first Status mints one), disabled is always empty,
+	// and allow passes the native id through unchanged (upstream behavior).
+	// Callers must not assume any policy's shape: report this field as-is and
+	// use AwaitConversationID when a fresh run's handle is needed.
 	ConversationID string
 	State          string // "running"
 }
@@ -397,7 +404,11 @@ func cutSplicedAgyError(raw string) string {
 // progress file. Its budget is config.ConversationIDWait.
 const conversationIDPoll = 50 * time.Millisecond
 
-// AwaitConversationID reports the conversation a run belongs to. A run that
+// AwaitConversationID reports the conversation a run belongs to. It is the
+// mandatory gate for a caller that wants to echo a conversation id back: it
+// applies the session policy's caller-visible shape (the opaque handle under
+// managed-only, the native id only under allow) where Job.ConversationID from
+// StartJob already carries that policy-shaped value. A run that
 // already names one (a continuation) returns it at once; a fresh one polls the
 // job's progress file until the supervisor records the id agy reported, the job
 // turns out to be over, the caller cancels ctx, or the budget expires. It returns
@@ -1015,7 +1026,19 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 	// a fresh run is named by agy's init event a moment later, and waiting for that
 	// is AwaitConversationID's job, paid only by the caller that reports the id in
 	// its own response.
-	return Job{ID: id, ConversationID: req.ConversationID, State: StateRunning}, nil
+	// The caller-visible value follows the session policy: managed-only returns
+	// the opaque handle the caller sent (req.ConversationID now holds the
+	// native id, which must never reach a caller), the same shape as the
+	// idempotent-replay path above and as Status; allow keeps upstream's
+	// native passthrough byte-identical; disabled has nothing to return.
+	// Returning the raw native id under managed-only would make StartJob
+	// disagree with the replay path and re-open the F-09(2) leak on the first
+	// caller that skips AwaitConversationID.
+	convID := req.ConversationID
+	if m.cfg.Policy.SessionPolicy == policy.SessionPolicyManagedOnly {
+		convID = req.sessionHandle
+	}
+	return Job{ID: id, ConversationID: convID, State: StateRunning}, nil
 }
 
 // openSessionChannels provisions the path B session mounts for a job (the

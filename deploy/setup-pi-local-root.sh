@@ -44,8 +44,12 @@ PIDS_MAX=${PI_SETUP_PIDS_MAX:-128}
 # name; a second instance passes its own (for example PI_SETUP_TABLE=agy_pi_p2).
 TABLE=${PI_SETUP_TABLE:-agy_pi_review}
 # PI_SETUP_DRY_RUN=1: derive everything, parse the ruleset with nft --check,
-# print it, and exit before any mutation (no remount, no cgroup writes, no
-# live table replacement).
+# print it, and exit before any real mutation (no remount, no controller
+# enablement, no limits, no ownership, no live table replacement). Because
+# the kernel resolves socket cgroupv2 paths during check mode, the dry run
+# DOES create the empty target subtree (mkdir only) and removes it again if
+# it created it: without that, every rule fails the path check on a fresh
+# host and the precheck cannot run before the real setup.
 DRY_RUN=${PI_SETUP_DRY_RUN:-}
 
 die() {
@@ -126,7 +130,27 @@ esac
 # file against the real kernel before anything is applied, so a syntax or
 # semantic error refuses the setup without touching the live ruleset.
 RULES_FILE=$(mktemp "${TMPDIR:-/tmp}/agy-nft-rules.XXXXXX")
-trap 'rm -f "$RULES_FILE"' EXIT
+# The kernel validates socket cgroupv2 paths during nft --check, so the
+# subtree must exist even in check mode. A dry run creates it empty (mkdir
+# only: no controllers enabled, no limits written, no ownership) and removes
+# again exactly the directories it created; a pre-existing subtree (a real
+# setup ran before) is validated as-is and left alone.
+CG_CREATED=""
+cg_cleanup() {
+    rm -f "$RULES_FILE"
+    if [ -n "$CG_CREATED" ]; then
+        d="$CG"
+        while [ "$d" != "$CG_ROOT" ] && [ "$d" != "/" ] && [ -n "$d" ]; do
+            rmdir "$d" 2>/dev/null || break
+            d=$(dirname "$d")
+        done
+    fi
+}
+trap cg_cleanup EXIT
+if [ -n "$DRY_RUN" ] && [ ! -d "$CG" ]; then
+    mkdir -p "$CG" || die "dry-run cannot create the validation subtree $CG"
+    CG_CREATED=1
+fi
 {
     printf 'table inet %s {\n' "$TABLE"
     printf '\tchain egress {\n'

@@ -37,8 +37,13 @@ func TestSetupPiLocalRootRulesetShape(t *testing.T) {
 		// cgroup-scoped like every rule here, not host-wide.
 		`ct state established,related counter accept`,
 		// The dry-run path is the deployment precheck (nft --check against
-		// the real kernel, no mutation).
+		// the real kernel, no mutation). The kernel resolves cgroup paths in
+		// check mode, so the dry run creates the empty subtree and removes
+		// again only what it created (a pre-existing subtree is left alone).
 		`PI_SETUP_DRY_RUN`,
+		`if [ -n "$DRY_RUN" ] && [ ! -d "$CG" ]; then`,
+		`CG_CREATED=1`,
+		`rmdir "$d" 2>/dev/null || break`,
 		// A trailing slash would inflate the level count; it is normalized.
 		`CG=${CG%/}`,
 	}

@@ -143,8 +143,10 @@ replies are accepted as established traffic). Run as root:
 
     sudo ./setup-pi-local-root.sh /sys/fs/cgroup/agy-pi-review <run-user> 3128
 
-Preflight the ruleset first (real kernel nft --check, no mutation; useful
-before a deployment and after any change to the script):
+Preflight the ruleset first (real kernel nft --check; creates and removes
+the empty target subtree because the kernel validates cgroup paths in
+check mode, touches nothing else; useful before a deployment and after
+any change to the script):
 
     sudo PI_SETUP_DRY_RUN=1 ./setup-pi-local-root.sh /sys/fs/cgroup/agy-pi-review <run-user> 3128
 

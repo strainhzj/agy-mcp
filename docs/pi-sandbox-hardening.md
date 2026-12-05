@@ -296,7 +296,7 @@ Phase 1 只交付并验证一套 Linux 启动器及部署清单。可用系统�
 
 - **控制面**: 最小化宿主机文件视图, 持有项目配置、只读程序、专用作业状态及入站令牌；这些状态和令牌不进 worker。由控制面监管 worker 并通过受控通道接收输出, 不信任 worker 自行声明的作业归属。
 - **worker**: 使用与控制面分离的 OS 权限和进程视图, 只挂载必要的只读系统文件、固定版本的 `agy`、当前项目的只读快照和本实例所需的服务目录, 使用独立临时目录。采用挂载白名单, 禁止绑定宿主机全根目录；不挂载其他项目、个人配置、无关 socket 或控制面目录, 也不继承不需要的文件描述符。
-- **网络与资源**: Pi 仅能访问鉴权后的指定 MCP 端点, worker 仅获访问模型及服务认证所需的受控出站 (部署采用 cgroup v2 BPF 出站白名单: unit 侧 `IPAddressDeny=any` 加专用放行地址, 任一负控目的地可达即判定该机制未生效, 不得开放端点)。限额落到具体项: HTTP 请求体上限 (上游 go-sdk 默认 4 MiB)、HTTP 会话/在途/速率守卫 (§4.2)、探针并发与输出上限、每作业输出落盘上限 64 MiB (超限截断并留截断标记)、作业存储 `AGY_MCP_STATE_BUDGET`、CPU/内存/PID 限额 (如 `MemoryMax` / `CPUQuota` / pids)。由 OS 回收整个 worker 组, 不只依赖 POSIX 进程组。首版服务重启时清理未结束 worker, 已完成结果仍可查询, 未完成作业标记为 `interrupted`。
+- **网络与资源**: Pi 仅能访问鉴权后的指定 MCP 端点, worker 仅获访问模型及服务认证所需的受控出站 (部署采用 cgroup v2 BPF 出站白名单: unit 侧 `IPAddressDeny=any` 加专用放行地址, 任一负控目的地可达即判定该机制未生效, 不得开放端点)。限额落到具体项: HTTP 请求体上限 (上游 go-sdk 默认 4 MiB)、HTTP 会话/在途/速率守卫 (§4.2)、探针并发与输出上限、每作业输出落盘上限 64 MiB (超限截断并留截断标记)、作业存储 `AGY_MCP_STATE_BUDGET`、path B 捕获槽位: managed-only 下 `sessions-out` 挂载为内核限定的 tmpfs (`PI_SESSION_OUT_SIZE`, 默认 128MiB), worker 对 `/sessout/current` 的洪灌在该 tmpfs 上 ENOSPC, 不触及宿主机磁盘; 声明权衡: 从未被轮询同步的 outbox 不跨服务重启保留 (已铸句柄及其注入子集在宿主盘 `sessions/` 下, 不受影响)、CPU/内存/PID 限额 (如 `MemoryMax` / `CPUQuota` / pids)。由 OS 回收整个 worker 组, 不只依赖 POSIX 进程组。首版服务重启时清理未结束 worker, 已完成结果仍可查询, 未完成作业标记为 `interrupted`。
 - **发布物**: 固定 `agy` 版本、挂载和网络规则, 提供清单及启动/停机操作步骤。缺少隔离或资源限制则不对 Pi 开放端点；不提供裸跑回退。
 
 #### Phase 1 配置示例 (由受控启动器注入)

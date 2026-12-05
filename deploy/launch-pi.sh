@@ -85,6 +85,7 @@ PI_SYNC_WAIT_CAP="${PI_SYNC_WAIT_CAP:-50s}"
 PI_SESSION_POLICY="${PI_SESSION_POLICY:-disabled}"
 PI_SESSION_TTL="${PI_SESSION_TTL:-168h}"
 PI_GEMINI_TMPFS_SIZE="${PI_GEMINI_TMPFS_SIZE:-256MiB}"
+PI_SESSION_OUT_SIZE="${PI_SESSION_OUT_SIZE:-128MiB}"
 # Optional cgroup subtree the whole instance tree self-enrolls into (resource
 # caps plus the nft egress whitelist scope). Prepared by the root-side setup
 # script on hosts without systemd; unset keeps upstream behavior.
@@ -214,11 +215,12 @@ PI_SNAPSHOT_FINGERPRINT="sha256:$PI_SNAPSHOT_FINGERPRINT"
 "$PI_BWRAP" --ro-bind / / /bin/true >/dev/null 2>&1 \
     || die "nested bubblewrap test failed; this build cannot host the two-level isolation"
 "$PI_BWRAP" --help 2>&1 | grep -q -- '--size' \
-    || die "this bubblewrap has no --size option; the worker's .gemini tmpfs cannot be bounded"
+    || die "this bubblewrap has no --size option; the worker's .gemini tmpfs and the capture slot cannot be bounded"
 
-# gemini_size_bytes converts 256MiB-style suffixes (case-insensitive) or a
-# bare byte count to bytes, so PI_GEMINI_TMPFS_SIZE reads like a size.
-gemini_size_bytes() {
+# size_bytes converts 256MiB-style suffixes (case-insensitive) or a
+# bare byte count to bytes, so PI_GEMINI_TMPFS_SIZE and PI_SESSION_OUT_SIZE
+# read like a size.
+size_bytes() {
     v=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
     case "$v" in
         *kib) mul=1024; v=${v%kib} ;;
@@ -232,9 +234,12 @@ gemini_size_bytes() {
     esac
     echo $((v * mul))
 }
-PI_GEMINI_TMPFS_BYTES=$(gemini_size_bytes "$PI_GEMINI_TMPFS_SIZE") \
+PI_GEMINI_TMPFS_BYTES=$(size_bytes "$PI_GEMINI_TMPFS_SIZE") \
     || die "PI_GEMINI_TMPFS_SIZE must be like 256MiB or a plain byte count"
 [ "$PI_GEMINI_TMPFS_BYTES" -gt 0 ] || die "PI_GEMINI_TMPFS_SIZE must be positive"
+PI_SESSION_OUT_BYTES=$(size_bytes "$PI_SESSION_OUT_SIZE") \
+    || die "PI_SESSION_OUT_SIZE must be like 128MiB or a plain byte count"
+[ "$PI_SESSION_OUT_BYTES" -gt 0 ] || die "PI_SESSION_OUT_SIZE must be positive"
 
 # The fixed neutral path the OUTER namespace binds the host snapshot at, and
 # what the project manifest names as its snapshot root. It is deliberately not
@@ -425,14 +430,18 @@ chmod 555 "$stage/bin/agy-mcp"
         printf '  --ro-bind-try /seed /seed \\\n'
         # The session channels exist only under managed-only: binding them
         # into a disabled worker would hand it the retained live session
-        # subset and a writable control-plane host directory after a Phase
+        # subset and a writable control-plane directory after a Phase
         # 3.4 rollback to disabled (the rollback must close path B, not keep
-        # its mounts). /sessout remains a writable host mount by design while
-        # managed-only needs it for path B capture; it is never bound
-        # otherwise.
+        # its mounts). The capture slot is the tmpfs-backed sessions-out
+        # subtree (the outer namespace mounts it over /state/sessions-out
+        # with a kernel-enforced --size): the worker still sees it under the
+        # neutral writable /sessout/current spelling, but a flooding or
+        # injected worker hits ENOSPC on the tmpfs instead of filling the
+        # host disk, and the control plane's budget never has to evict
+        # sessions-out to make that true. It is never bound otherwise.
         if [ "$PI_SESSION_POLICY" = managed-only ]; then
             printf '  --ro-bind-try /sesslive/current /sesslive/current \\\n'
-            printf '  --bind-try /sessout/current /sessout/current \\\n'
+            printf '  --bind-try /state/sessions-out/current /sessout/current \\\n'
         fi
         printf '  --size %s --tmpfs /home/worker/.gemini \\\n' "$PI_GEMINI_TMPFS_BYTES"
     else
@@ -553,13 +562,38 @@ else
 fi
 
 # Path B session channels: per-handle capture outboxes and the live injection
-# subset, both under the state dir. The outer namespace binds them so the
-# control plane populates live/ (inside, through /state) and reads out/, and
-# the inner worker namespace gets live/ read-only and out/ writable through
-# the two fixed binds below (managed-only injects through AGY_SESSION_IN/OUT;
-# disabled/allow instances leave them empty and the channels stay inert).
+# subset, both under the state dir. The control plane populates live/ and
+# reads out/ through /state; the inner worker namespace gets live/ read-only
+# and out/ writable through the two fixed binds in the generated wrapper
+# (managed-only injects through AGY_SESSION_IN/OUT; disabled/allow instances
+# leave them empty and the channels stay inert). Under managed-only the
+# sessions-out subtree is additionally covered by the outer namespace's
+# size-bounded tmpfs above, so the host dir created here stays empty and
+# only backs the mountpoint.
 mkdir -p "$PI_STATE_DIR/sessions-live" "$PI_STATE_DIR/sessions-out" \
     || die "creating session channel dirs failed"
+
+# The capture slot must not be a writable host directory: a stuck or injected
+# worker that finds /sessout/current through /proc/self/mountinfo could fill
+# the host partition, and no control-plane sweep bounds it in flight
+# (enforceStateBudget removes only terminal jobs/<id> dirs; the periodic sweep
+# runs at JobTTL/2, so the slot and lagging outboxes are unbounded between
+# sweeps). Under managed-only the outer namespace therefore mounts a
+# size-bounded tmpfs over the state dir's sessions-out subdir, so the slot
+# and every archived outbox live in kernel-bounded memory charged to this
+# unit's MemoryMax: a flooding worker hits ENOSPC instead of the host disk.
+# The control plane reads the same subtree through /state, so no manager
+# path changes. MEASURED (sandbox bwrap, 2026-12-05): the tmpfs composes
+# over the earlier --bind, hides the host dir, and enforces the size.
+# The trade is explicit: outboxes that were never synced (a completed job
+# whose Status was never polled) are lost on a service restart, while minted
+# handles and their injected subsets (sessions/, on the state disk) are
+# unaffected. run_sync and run+wait sync the outbox within the completing
+# call, so the normal paths never sit in that window.
+SESSION_OUT_TMPFS=""
+if [ "$PI_SESSION_POLICY" = managed-only ]; then
+    SESSION_OUT_TMPFS="--size $PI_SESSION_OUT_BYTES --tmpfs /state/sessions-out"
+fi
 
 # ---------------------------------------------------------------------------
 # Launch the control plane inside the outer namespace.
@@ -601,10 +635,10 @@ exec "$PI_BWRAP" \
     --tmpfs /run \
     --ro-bind "$PI_SNAPSHOT_DIR" "$PI_SNAPSHOT_MOUNT" \
     --bind "$PI_STATE_DIR" /state \
+    $SESSION_OUT_TMPFS \
     --ro-bind "$stage" /stage \
     --ro-bind-try "$PI_CONTROL_DIR/gemini" /seed \
     --bind "$PI_STATE_DIR/sessions-live" /sesslive \
-    --bind "$PI_STATE_DIR/sessions-out" /sessout \
     $CG_BIND \
     --die-with-parent \
     --new-session \

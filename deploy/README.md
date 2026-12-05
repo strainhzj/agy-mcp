@@ -114,8 +114,13 @@ instance with its own identity, state dir, token and endpoint, never a wider
   evicts the oldest removable terminal jobs when the store outgrows it, and
   the HTTP endpoint is bounded by an idle-session timeout, a session count,
   an in-flight cap and a request rate (profile defaults; no operator
-  opt-in). The worker's only persistent writable host path is gone: its agy
-  config lives on the per-job size-limited tmpfs.
+  opt-in). The worker has no persistent writable host path at all: its agy
+  config lives on the per-job size-limited tmpfs, and under managed-only
+  the capture slot (sessions-out) lives on a kernel-bounded tmpfs of its
+  own (`PI_SESSION_OUT_SIZE`), so a flooding worker hits ENOSPC before the
+  host disk grows. Outboxes that were never synced (a completed job whose
+  Status was never polled) do not survive a service restart; minted
+  handles and their injected subsets do.
 
 ## What this deployment does not prove
 
@@ -248,7 +253,10 @@ verification either way.
       namespace makes this structural; verify it anyway); the output cap
       holds against a flooding fake worker; a flood WRITE into the worker's
       agy config path fails once the tmpfs size bound is hit and the host
-      disk does not grow; the state disk budget evicts the oldest terminal
+      disk does not grow; under managed-only a flood WRITE into the worker's
+      /sessout/current capture slot fails the same way once
+      PI_SESSION_OUT_SIZE is hit (and a df inside the outer namespace shows
+      the tmpfs, not the state dir); the state disk budget evicts the oldest terminal
       jobs when padded past it and never a running one; the HTTP guards
       reject excess sessions, in-flight requests and over-rate requests
       (429/503) while normal calls pass; restarting the service reaps

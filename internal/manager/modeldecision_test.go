@@ -676,15 +676,10 @@ func TestDoctorDecisionCheckTokenFailure(t *testing.T) {
 // outage from a configuration mismatch (audit R-08/N-04). Red line: the
 // reason attachment in decideAndCheck.
 func TestDecideAndCheckWhitelistRefusalCarriesDegradeReason(t *testing.T) {
-	m, _ := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", []string{"claude-opus-5-5-high"},
-		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			return &mcp.CallToolResult{StructuredContent: decideAnswer("gemini-4-neon-xhigh", "GEMINI_SUB", nil)}, nil
-		})
 	// No DefaultModel: the degraded fallback is the empty model, which the
-	// whitelist refuses; the decision itself never ran (whitelist-projected
-	// restriction admits the catalog, so the decide fires and fails)... use
-	// an unreachable endpoint for a clean degraded path instead.
-	m = newManager(t, managerOpts{
+	// whitelist refuses; the decision itself cannot complete (unreachable
+	// endpoint) so the degraded path is taken cleanly.
+	m := newManager(t, managerOpts{
 		stateDir: t.TempDir(), maxConcurrency: 4,
 		pol: policy.Policy{AllowedModels: []string{"claude-opus-5-5-high"}},
 		decision: config.DecisionConfig{

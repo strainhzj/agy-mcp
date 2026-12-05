@@ -317,7 +317,8 @@ type decisionCatalogFlight struct {
 // fetch is remembered for the backoff window so a broken decision service is
 // not re-fetched per start, and within that window the last error answers
 // immediately. The fetch runs on a context decoupled from the first caller's
-// cancellation (the per-request HTTP timeout still bounds it), so one
+// cancellation (each HTTP request within it is still bounded by the client
+// timeout, and the fetch itself by its own fetchBudget context), so one
 // impatient caller cannot abort a fetch the others are waiting on.
 func (m *Manager) policyCatalog(ctx context.Context) (*decision.PolicyCatalog, error) {
 	m.decisionMu.Lock()

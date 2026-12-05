@@ -1,9 +1,11 @@
 package decision
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -71,9 +73,7 @@ func newTestService(t *testing.T, decide, inspect mcp.ToolHandler) (*Client, *ca
 		})
 	}
 	if inspect != nil {
-		srv.AddTool(&mcp.Tool{Name: "inspect_policy", InputSchema: objSchema}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			return inspect(ctx, req)
-		})
+		srv.AddTool(&mcp.Tool{Name: "inspect_policy", InputSchema: objSchema}, inspect)
 	}
 	handler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server { return srv }, nil)
 	ts := httptest.NewServer(handler)
@@ -455,5 +455,50 @@ func TestRedirectNotFollowed(t *testing.T) {
 	}
 	if n := evilHits.Load(); n != 0 {
 		t.Fatalf("redirect target was hit %d time(s); the token-bearing client followed a redirect", n)
+	}
+}
+
+// A CallTool-stage failure (initialize succeeds, the decide call fails at
+// the transport layer) must classify as unavailable with the unavailable
+// message, never the timeout text. Red line for audit R-05: the previous
+// build passed timeoutMsg as classify's fallback here, and no test exercised
+// this stage, so the wrong message shipped green.
+func TestDecideCallToolFailureClassified(t *testing.T) {
+	sdkHandler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
+		srv := mcp.NewServer(&mcp.Implementation{Name: "fake", Version: "0"}, nil)
+		srv.AddTool(&mcp.Tool{Name: "decide", InputSchema: json.RawMessage(`{"type":"object"}`)},
+			func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return &mcp.CallToolResult{StructuredContent: decideAnswer("d_call", "m", "c", nil)}, nil
+			})
+		return srv
+	}, nil)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		var probe struct {
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(body, &probe)
+		if r.Method == http.MethodPost && probe.Method == "tools/call" {
+			// The initialize handshake succeeds through the real SDK path;
+			// only the decide call dies at the transport layer.
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		sdkHandler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	c := NewClient(ts.URL, "", "model_selection", "agy-model-selection", 5*time.Second)
+	_, err := c.Decide(t.Context(), DecisionInput{Task: TaskExecute}, nil, "agent-1")
+	de, ok := errors.AsType[*Error](err)
+	if !ok || de.Kind != KindUnavailable {
+		t.Fatalf("Decide error = %v, want KindUnavailable", err)
+	}
+	if de.Error() != unavailableMsg {
+		t.Errorf("sanitized message = %q, want %q (audit R-05: never the timeout text)", de.Error(), unavailableMsg)
+	}
+	if strings.Contains(err.Error(), ts.URL) {
+		t.Errorf("sanitized message leaked the endpoint: %v", err)
 	}
 }

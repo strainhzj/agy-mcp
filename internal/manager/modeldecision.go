@@ -144,15 +144,14 @@ func (m *Manager) applyModelDecision(req StartRequest) (StartRequest, error) {
 	default:
 		var decideErr error
 		outcome, decideErr = m.decisionClient.Decide(ctx, in, m.cfg.Policy.AllowedModels, m.decisionAgentID(req))
-		if decideErr != nil {
+		switch {
+		case decideErr != nil:
 			reason = m.decisionReason("decide failed", decideErr)
-		} else if outcome.Model == "" {
-			if len(m.cfg.Policy.AllowedModels) > 0 {
-				reason = whitelistMismatchReason
-			} else {
-				reason = noUsableModelReason
-			}
-		} else {
+		case outcome.Model == "" && len(m.cfg.Policy.AllowedModels) > 0:
+			reason = whitelistMismatchReason
+		case outcome.Model == "":
+			reason = noUsableModelReason
+		default:
 			selected := modelID(outcome.Model)
 			req.Model = selected
 			req.decision = decisionRecord(d, outcome, selected)
@@ -165,7 +164,9 @@ func (m *Manager) applyModelDecision(req StartRequest) (StartRequest, error) {
 	rec := &jobstore.DecisionRecord{Mode: d.Mode, PolicyID: d.PolicyID, Degraded: reason}
 	if outcome != nil {
 		rec.DecisionID = outcome.DecisionID
-		rec.PolicyID = outcome.PolicyID
+		if outcome.PolicyID != "" {
+			rec.PolicyID = outcome.PolicyID
+		}
 		rec.PolicyHash = outcome.PolicyHash
 		rec.PolicyLabel = outcome.PolicyLabel
 		rec.Recommended = outcome.Recommended
@@ -256,7 +257,7 @@ func (m *Manager) buildDecisionInput(ctx context.Context, d config.DecisionConfi
 		}
 		in.RestrictTo = append(in.RestrictTo, decision.Candidate{ModelID: cand.ModelID, Channel: cand.Channel})
 	}
-	admissible := !(len(cat.Candidates) > 0 && len(allowed) > 0 && len(in.RestrictTo) == 0)
+	admissible := len(cat.Candidates) == 0 || len(allowed) == 0 || len(in.RestrictTo) > 0
 	// Quota materials come from the cached snapshot only, never a probe: a
 	// decide that waited on agy would chain one slow dependency into another
 	// on the start path. Without a trusted snapshot the input carries no
@@ -316,7 +317,7 @@ type decisionCatalogFlight struct {
 // fetch is remembered for the backoff window so a broken decision service is
 // not re-fetched per start, and within that window the last error answers
 // immediately. The fetch runs on a context decoupled from the first caller's
-// cancelation (the per-request HTTP timeout still bounds it), so one
+// cancellation (the per-request HTTP timeout still bounds it), so one
 // impatient caller cannot abort a fetch the others are waiting on.
 func (m *Manager) policyCatalog(ctx context.Context) (*decision.PolicyCatalog, error) {
 	m.decisionMu.Lock()
@@ -345,34 +346,47 @@ func (m *Manager) policyCatalog(ctx context.Context) (*decision.PolicyCatalog, e
 	m.catalogInflight = f
 	m.decisionMu.Unlock()
 
-	fetchCtx := context.WithoutCancel(ctx)
-	var cat *decision.PolicyCatalog
-	var err error
-	func() {
+	// The fetch runs on its own goroutine with its own context bounded by the
+	// configured budget, decoupled from any one caller's cancellation (mirrors
+	// fetchQuota): an impatient caller must not abort a fetch the others are
+	// waiting on, and no caller waits on the network under the lock. The
+	// deferred cleanup publishes the result before close(done), records the
+	// backoff state, and clears the inflight slot even when the client
+	// panics.
+	go func() {
 		defer func() {
 			if r := recover(); r != nil {
-				cat, err = nil, fmt.Errorf("inspect_policy panicked: %v", r)
+				f.cat, f.err = nil, fmt.Errorf("inspect_policy panicked: %v", r)
 			}
+			m.decisionMu.Lock()
+			if f.err == nil {
+				m.decisionCatalog = f.cat
+				m.decisionCatalogUntil = m.now().Add(decisionCatalogTTL)
+				m.catalogErr = nil
+			} else {
+				m.catalogErr = f.err
+				m.catalogErrAt = m.now()
+			}
+			m.catalogInflight = nil
+			m.decisionMu.Unlock()
+			close(f.done)
 		}()
-		cat, err = m.decisionClient.InspectPolicy(fetchCtx)
+		fetchBudget := m.cfg.Decision.Timeout
+		if fetchBudget <= 0 {
+			fetchBudget = config.DefaultDecisionTimeout
+		}
+		fetchCtx, cancel := context.WithTimeout(context.Background(), fetchBudget)
+		defer cancel()
+		f.cat, f.err = m.decisionClient.InspectPolicy(fetchCtx)
 	}()
 
-	m.decisionMu.Lock()
-	if err == nil {
-		m.decisionCatalog = cat
-		m.decisionCatalogUntil = m.now().Add(decisionCatalogTTL)
-		m.catalogErr = nil
-	} else {
-		m.catalogErr = err
-		m.catalogErrAt = m.now()
+	// The leader waits exactly like a follower: its own budget applies.
+	select {
+	case <-f.done:
+		return f.cat, f.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	m.catalogInflight = nil
-	m.decisionMu.Unlock()
-	// Publish the results before closing done: a woken follower must never
-	// observe the zero values (mirrors fetchQuota).
-	f.cat, f.err = cat, err
-	close(f.done)
-	return cat, err
 }
 
 // decisionAgentID is the session-scoped identity every decide must carry.

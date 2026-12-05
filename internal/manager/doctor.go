@@ -3,7 +3,9 @@ package manager
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -330,11 +332,16 @@ func (m *Manager) checkDecision(ctx context.Context) CheckResult {
 	defer cancel()
 	cat, err := m.decisionClient.InspectPolicy(probeCtx)
 	if err != nil {
+		// err carries the sanitized classification; the Unwrap chain
+		// (endpoint, token path, remote response text) goes to the server
+		// log, so an operator sees the root cause without it reaching any
+		// caller-facing report.
+		log.Printf("agy-mcp: doctor decision probe failed: %v (detail: %v)", err, errors.Unwrap(err))
 		detail := "starts degrade"
 		if d.RefuseOnFailure() {
 			detail = "starts are refused"
 		}
-		return CheckResult{checkDecisionName, CheckFail, fmt.Sprintf("policy %s unreachable: %v (%s)", d.PolicyID, err, detail)}
+		return CheckResult{checkDecisionName, CheckFail, fmt.Sprintf("policy %s probe failed: %v (%s)", d.PolicyID, err, detail)}
 	}
 	return CheckResult{checkDecisionName, CheckPass, fmt.Sprintf("mode %s, failure %s, task %s; policy %s %s (%d candidate(s))", d.Mode, d.OnFailure, d.Task, cat.PolicyID, cat.Label, len(cat.Candidates))}
 }

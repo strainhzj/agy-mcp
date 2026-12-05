@@ -229,12 +229,13 @@ func (c *Client) call(ctx context.Context, tool string, args map[string]any) (*m
 		go func() { _ = sess.Close(); close(done) }()
 		select {
 		case <-done:
+		case <-ctx.Done():
 		case <-time.After(sessCloseGrace):
 		}
 	}()
 	res, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
 	if err != nil {
-		return nil, classify(err, timeoutMsg)
+		return nil, classify(err, unavailableMsg)
 	}
 	if res.IsError {
 		return nil, fail(KindRefused, refusedMsg, fmt.Errorf("%s: %s", tool, firstText(res)))

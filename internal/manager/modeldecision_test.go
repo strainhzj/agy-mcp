@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -356,10 +357,11 @@ func TestApplyModelDecisionNoWhitelistedRecommendationDegrades(t *testing.T) {
 
 // T4c: the whitelist admits nothing the policy offers, so no decide is sent;
 // the failure semantics apply directly. Refuse mode pins the path. Under
-// degraded semantics the no-admissible branch is only reachable when the
-// degraded fallback (e.g. a DefaultModel that is not in the policy catalog)
-// itself fails CheckModelAllowed, which then refuses fail-closed with the
-// degrade reason attached.
+// degraded semantics the no-admissible branch can also surface as a normal
+// degraded start: a DefaultModel inside the server whitelist but outside the
+// policy catalog passes CheckModelAllowed, so the run proceeds on it with
+// the no-admissible reason recorded (audit N-03: the earlier wording denied
+// that path).
 func TestApplyModelDecisionNoAdmissibleCandidateSkipsDecide(t *testing.T) {
 	m, caps := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureRefuse, "", []string{"claude-opus-5-5-high"},
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -521,7 +523,7 @@ func TestRequestKeyNilKeyModelFallsBack(t *testing.T) {
 // for audit R-02: publishing the flight after close(done) races and hands
 // followers a nil catalog; running the gate with -race catches the write.
 func TestPolicyCatalogConcurrentSingleFlight(t *testing.T) {
-	m, cap := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", nil,
+	m, caps := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", nil,
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return &mcp.CallToolResult{StructuredContent: decideAnswer("gemini-4-neon-xhigh", "GEMINI_SUB", nil)}, nil
 		})
@@ -546,7 +548,7 @@ func TestPolicyCatalogConcurrentSingleFlight(t *testing.T) {
 			t.Fatalf("caller %d got catalog %+v, want the real catalog", i, cats[i])
 		}
 	}
-	if got := cap.inspectCount(); got != 1 {
+	if got := caps.inspectCount(); got != 1 {
 		t.Fatalf("inspect_policy calls = %d, want 1 (singleflight)", got)
 	}
 	m.decisionMu.Lock()
@@ -639,5 +641,70 @@ func TestPolicyCatalogCachedWithinTTL(t *testing.T) {
 	decided()
 	if caps.inspectCount() != 2 {
 		t.Fatalf("inspects after TTL = %d, want a re-fetch", caps.inspectCount())
+	}
+}
+
+// A doctor probe failure that is not an unreachability (here: an invalid
+// token file) must report its own class, never a hardcoded "unreachable"
+// (audit R-04: the previous wording misdiagnosed token/refused/malformed
+// failures). Red line: the checkDecision failure formatting.
+func TestDoctorDecisionCheckTokenFailure(t *testing.T) {
+	tokenFile := t.TempDir() + "/token"
+	if err := os.WriteFile(tokenFile, []byte("short"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := newManager(t, managerOpts{
+		stateDir: t.TempDir(), maxConcurrency: 4,
+		decision: config.DecisionConfig{
+			Mode: config.DecisionModeSuggest, OnFailure: config.DecisionOnFailureRefuse,
+			Endpoint: "http://192.168.5.42:8340/mcp", TokenFile: tokenFile,
+			PolicyID: "agy-model-selection", Scenario: "model_selection",
+			Task: "execute", Timeout: time.Second,
+		},
+	})
+	got := m.checkDecision(t.Context())
+	if got.Status != CheckFail {
+		t.Fatalf("check = %+v, want FAIL", got)
+	}
+	if !strings.Contains(got.Detail, "token") || strings.Contains(got.Detail, "unreachable") {
+		t.Fatalf("detail = %q, want the token class without an unreachable claim", got.Detail)
+	}
+}
+
+// A degraded decision whose fallback model the whitelist refuses must carry
+// the degrade reason in the refusal, so the caller can tell a decision
+// outage from a configuration mismatch (audit R-08/N-04). Red line: the
+// reason attachment in decideAndCheck.
+func TestDecideAndCheckWhitelistRefusalCarriesDegradeReason(t *testing.T) {
+	m, _ := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", []string{"claude-opus-5-5-high"},
+		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{StructuredContent: decideAnswer("gemini-4-neon-xhigh", "GEMINI_SUB", nil)}, nil
+		})
+	// No DefaultModel: the degraded fallback is the empty model, which the
+	// whitelist refuses; the decision itself never ran (whitelist-projected
+	// restriction admits the catalog, so the decide fires and fails)... use
+	// an unreachable endpoint for a clean degraded path instead.
+	m = newManager(t, managerOpts{
+		stateDir: t.TempDir(), maxConcurrency: 4,
+		pol: policy.Policy{AllowedModels: []string{"claude-opus-5-5-high"}},
+		decision: config.DecisionConfig{
+			Mode: config.DecisionModeSuggest, OnFailure: config.DecisionOnFailureDegraded,
+			Endpoint: deadEndpoint(), PolicyID: "agy-model-selection",
+			Scenario: "model_selection", Task: "execute", Timeout: time.Second,
+		},
+	})
+	normed, err := m.normalizeRequest(StartRequest{Prompt: "review", Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatalf("normalizeRequest: %v", err)
+	}
+	_, decideErr := m.decideAndCheck(normed)
+	if decideErr == nil {
+		t.Fatal("decideAndCheck succeeded, want the whitelist refusal with the degrade reason")
+	}
+	if !strings.Contains(decideErr.Error(), "(after model decision:") {
+		t.Fatalf("refusal = %v, want the attached degrade reason", decideErr)
+	}
+	if strings.Contains(decideErr.Error(), "http") {
+		t.Fatalf("refusal leaked an endpoint URL: %v", decideErr)
 	}
 }

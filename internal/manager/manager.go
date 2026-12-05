@@ -757,8 +757,8 @@ func (m *Manager) normalizeRequest(req StartRequest) (StartRequest, error) {
 	// happens here: the decide itself runs in StartJob after the idempotency
 	// claim (see decideAndCheck), so a replay never pays a decision call and
 	// a service outage in refuse mode never blocks the replay of an existing
-	// job. What normalize does record is the one no-network outcome — suggest
-	// with a caller-pinned model — and whether the model whitelist check is
+	// job. What normalize does record is the one no-network outcome, suggest
+	// with a caller-pinned model, and whether the model whitelist check is
 	// deferred to the decided model.
 	d := m.cfg.Decision
 	switch {
@@ -897,7 +897,7 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 		}
 	}()
 
-	// Model-decision routing runs only now — for a genuinely new job, after
+	// Model-decision routing runs only now, for a genuinely new job, after
 	// the idempotency claim: a replay must not pay a decide call, and a
 	// decision outage (refuse mode) must never block the replay of an
 	// existing job. The model whitelist is enforced here on the final model

@@ -180,8 +180,7 @@ func TestDecideEmptyRecommendationIsMalformed(t *testing.T) {
 			return &mcp.CallToolResult{StructuredContent: answer}, nil
 		}, nil)
 	_, err := c.Decide(t.Context(), DecisionInput{Task: TaskExecute}, nil, "agent-1")
-	var de *Error
-	if !errors.As(err, &de) || de.Kind != KindMalformed {
+	if de, ok := errors.AsType[*Error](err); !ok || de.Kind != KindMalformed {
 		t.Fatalf("Decide error = %v, want KindMalformed", err)
 	}
 }
@@ -195,8 +194,7 @@ func TestInspectPolicyMissingStructuredContent(t *testing.T) {
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "not structured"}}}, nil
 		})
 	_, err := c.InspectPolicy(t.Context())
-	var de *Error
-	if !errors.As(err, &de) || de.Kind != KindMalformed {
+	if de, ok := errors.AsType[*Error](err); !ok || de.Kind != KindMalformed {
 		t.Fatalf("InspectPolicy error = %v, want KindMalformed", err)
 	}
 }
@@ -212,8 +210,7 @@ func TestInspectPolicyMissingCandidates(t *testing.T) {
 			}}, nil
 		})
 	_, err := c.InspectPolicy(t.Context())
-	var de *Error
-	if !errors.As(err, &de) || de.Kind != KindMalformed {
+	if de, ok := errors.AsType[*Error](err); !ok || de.Kind != KindMalformed {
 		t.Fatalf("InspectPolicy error = %v, want KindMalformed", err)
 	}
 }
@@ -224,8 +221,8 @@ func TestDecideToolRefusal(t *testing.T) {
 			return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "missing_policy_id"}}}, nil
 		}, nil)
 	_, err := c.Decide(t.Context(), DecisionInput{Task: TaskExecute}, nil, "agent-1")
-	var de *Error
-	if !errors.As(err, &de) || de.Kind != KindRefused {
+	de, ok := errors.AsType[*Error](err)
+	if !ok || de.Kind != KindRefused {
 		t.Fatalf("Decide error = %v, want KindRefused", err)
 	}
 	// The sanitized message stays free of remote detail; the detail keeps the
@@ -243,9 +240,12 @@ func TestDecideUnreachable(t *testing.T) {
 	ts.Close() // a port nothing answers on
 	c := NewClient(ts.URL, "", "model_selection", "agy-model-selection", time.Second)
 	_, err := c.Decide(t.Context(), DecisionInput{Task: TaskExecute}, nil, "agent-1")
-	var de *Error
-	if !errors.As(err, &de) || de.Kind != KindUnavailable {
+	de, ok := errors.AsType[*Error](err)
+	if !ok || de.Kind != KindUnavailable {
 		t.Fatalf("Decide error = %v, want KindUnavailable", err)
+	}
+	if de.Error() != unavailableMsg {
+		t.Errorf("sanitized message = %q, want %q (audit R-05: never the timeout text)", de.Error(), unavailableMsg)
 	}
 	if strings.Contains(err.Error(), ts.URL) {
 		t.Errorf("sanitized message leaked the endpoint: %v", err)
@@ -270,8 +270,7 @@ func TestDecideTimeoutClassified(t *testing.T) {
 	t.Cleanup(ts.Close)
 	c := NewClient(ts.URL, "", "model_selection", "agy-model-selection", 300*time.Millisecond)
 	_, err := c.Decide(t.Context(), DecisionInput{Task: TaskExecute}, nil, "agent-1")
-	var de *Error
-	if !errors.As(err, &de) || de.Kind != KindTimeout {
+	if de, ok := errors.AsType[*Error](err); !ok || de.Kind != KindTimeout {
 		t.Fatalf("Decide error = %v, want KindTimeout", err)
 	}
 	if strings.Contains(err.Error(), ts.URL) {
@@ -421,8 +420,7 @@ func TestAuthTransportSendsAndRotatesToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := c.Decide(t.Context(), DecisionInput{Task: TaskExecute}, nil, "agent-1")
-	var de *Error
-	if !errors.As(err, &de) || de.Kind != KindToken {
+	if de, ok := errors.AsType[*Error](err); !ok || de.Kind != KindToken {
 		t.Fatalf("Decide error = %v, want KindToken", err)
 	}
 }

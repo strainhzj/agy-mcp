@@ -2,13 +2,12 @@
 // configuration lives in internal/config). The decide itself runs in StartJob
 // AFTER the idempotency claim (see decideAndCheck): a replay must not pay a
 // decision call, and a decision outage in refuse mode must never block the
-// replay of an existing job — the same ordering rule that keeps
-// checkPriority and the binary check after the claim. normalizeRequest only
-// marks which requests will be decided (StartRequest.deferModelCheck),
-// records the one no-network outcome (suggest with a caller-pinned model),
-// and snapshots the caller-visible model for requestKey
-// (StartRequest.keyModel), so a decision (and a retry's re-decision) never
-// changes a run's identity.
+// replay of an existing job (the same ordering rule that keeps checkPriority
+// and the binary check after the claim). normalizeRequest only marks which
+// requests will be decided (StartRequest.deferModelCheck), records the one
+// no-network outcome (suggest with a caller-pinned model), and snapshots the
+// caller-visible model for requestKey (StartRequest.keyModel), so a decision
+// (and a retry's re-decision) never changes a run's identity.
 //
 // Every failure that reaches meta.json or an MCP response is sanitized: the
 // caller sees a failure class from the decision package (no endpoint URLs,
@@ -71,17 +70,30 @@ const noUsableModelReason = "the decision produced no usable model"
 
 // decideAndCheck is the StartJob post-claim hook for a genuinely new job:
 // decide the model, then enforce the whitelist on the model that will
-// actually run (the decision's pick, or the degraded fallback — which may be
-// empty when no default is configured, and must then be refused exactly as
-// the pre-routing build refused it). Callers that hit the idempotency claim
-// never reach it, so a replay neither pays a decide call nor fails because
-// the decision service is down.
+// actually run (the decision's pick, or the degraded fallback, which may be
+// empty when no default is configured and must then be refused exactly as
+// the pre-routing build refused it). Requests whose model is already final
+// (routing off, or suggest with a caller-pinned model) return unchanged, so
+// a replay neither pays a decide call nor fails because the decision service
+// is down, and a caller-pinned model is never overridden.
 func (m *Manager) decideAndCheck(req StartRequest) (StartRequest, error) {
+	if !req.deferModelCheck {
+		// The model is final and was fully checked in normalize (routing
+		// off, or suggest with the caller's model): nothing to decide.
+		return req, nil
+	}
 	req, err := m.applyModelDecision(req)
 	if err != nil {
 		return StartRequest{}, err
 	}
 	if err := m.cfg.Policy.CheckModelAllowed(req.Model); err != nil {
+		// The final model (the decision's pick, or the degraded fallback) is
+		// not runnable under the whitelist. Fail-closed is correct; surface
+		// the decision's own degrade reason with it, so the caller can tell
+		// a service outage from a plain configuration mismatch.
+		if req.decision != nil && req.decision.Degraded != "" {
+			return StartRequest{}, fmt.Errorf("%w (after model decision: %s)", err, req.decision.Degraded)
+		}
 		return StartRequest{}, err
 	}
 	return req, nil
@@ -95,9 +107,9 @@ func (m *Manager) decideAndCheck(req StartRequest) (StartRequest, error) {
 // never stretch a start beyond the configured budget.
 func (m *Manager) applyModelDecision(req StartRequest) (StartRequest, error) {
 	d := m.cfg.Decision
-	if !d.Enabled() {
-		// Routing off: the pre-decision model is final (and was fully checked
-		// in normalize). No record, no network, no failure semantics.
+	if !d.Enabled() || !req.deferModelCheck {
+		// Routing off, or the model is already final: the pre-decision model
+		// stands (and was fully checked in normalize). No record, no network.
 		return req, nil
 	}
 	timeout := d.Timeout
@@ -120,10 +132,10 @@ func (m *Manager) applyModelDecision(req StartRequest) (StartRequest, error) {
 	var reason string
 	switch {
 	case inErr != nil:
-		// Catalog unavailable: the decide still runs, unrestricted; the
-		// whitelist filter on its answer plus CheckModelAllowed keep it
-		// safe. Recorded separately from a decide failure so operations can
-		// tell a catalog outage from a decision outage.
+		// Catalog unavailable: the decide is skipped (a broken endpoint
+		// would only fail again), and the failure semantics apply directly.
+		// Recorded separately from a decide failure so operations can tell a
+		// catalog outage from a decision outage.
 		reason = m.decisionReason("policy catalog unavailable", inErr)
 	case !admissible:
 		// The whitelist admits nothing the policy offers: a decide would be
@@ -143,13 +155,7 @@ func (m *Manager) applyModelDecision(req StartRequest) (StartRequest, error) {
 		} else {
 			selected := modelID(outcome.Model)
 			req.Model = selected
-			req.decision = &jobstore.DecisionRecord{
-				Mode: d.Mode, DecisionID: outcome.DecisionID,
-				PolicyID: outcome.PolicyID, PolicyHash: outcome.PolicyHash, PolicyLabel: outcome.PolicyLabel,
-				Model:       selected,
-				Channel:     outcome.Channel,
-				Recommended: outcome.Recommended,
-			}
+			req.decision = decisionRecord(d, outcome, selected)
 			return req, nil
 		}
 	}
@@ -168,13 +174,36 @@ func (m *Manager) applyModelDecision(req StartRequest) (StartRequest, error) {
 	return req, nil
 }
 
+// decisionRecord builds the audit trail for a used decision. The policy id
+// from the answer wins when the service sent one; the configured id stands
+// otherwise, so the record never loses who owns the policy.
+func decisionRecord(d config.DecisionConfig, outcome *decision.Outcome, selected string) *jobstore.DecisionRecord {
+	rec := &jobstore.DecisionRecord{
+		Mode:        d.Mode,
+		PolicyID:    d.PolicyID,
+		DecisionID:  outcome.DecisionID,
+		PolicyHash:  outcome.PolicyHash,
+		PolicyLabel: outcome.PolicyLabel,
+		Model:       selected,
+		Channel:     outcome.Channel,
+		Recommended: outcome.Recommended,
+	}
+	if outcome.PolicyID != "" {
+		rec.PolicyID = outcome.PolicyID
+	}
+	return rec
+}
+
 // decisionReason logs the full failure (endpoints, paths, remote text: the
 // server's own log is the right place for it) and returns the sanitized
-// class the caller-facing surfaces carry.
+// class the caller-facing surfaces carry. %v on a *decision.Error renders
+// only its sanitized message, so the Unwrap chain is logged separately.
 func (m *Manager) decisionReason(what string, err error) string {
 	log.Printf("agy-mcp: model decision %s: %v", what, err)
-	var de *decision.Error
-	if errors.As(err, &de) {
+	if detail := errors.Unwrap(err); detail != nil {
+		log.Printf("agy-mcp: model decision %s detail: %v", what, detail)
+	}
+	if de, ok := errors.AsType[*decision.Error](err); ok {
 		return de.Error()
 	}
 	return what
@@ -186,6 +215,9 @@ func (m *Manager) decisionReason(what string, err error) string {
 func (m *Manager) decisionFailure(req StartRequest, d config.DecisionConfig, reason string, detail error) (StartRequest, error) {
 	if detail != nil {
 		log.Printf("agy-mcp: model decision failed: %v", detail)
+		if unwrap := errors.Unwrap(detail); unwrap != nil {
+			log.Printf("agy-mcp: model decision failed detail: %v", unwrap)
+		}
 	}
 	if d.RefuseOnFailure() {
 		return StartRequest{}, fmt.Errorf("model decision failed: %s", reason)
@@ -209,9 +241,9 @@ func (m *Manager) buildDecisionInput(ctx context.Context, d config.DecisionConfi
 	}
 	cat, err := m.policyCatalog(ctx)
 	if err != nil {
-		// Catalog unavailable: the decide still runs, unrestricted; the
-		// whitelist filter on its answer plus CheckModelAllowed keep it
-		// safe. Admissible stays true so the decide happens.
+		// Catalog unavailable: the decide is skipped (a broken endpoint
+		// would only fail again) and the failure semantics apply directly;
+		// no decision is archived on a half-broken exchange.
 		return in, true, err
 	}
 	allowed := m.cfg.Policy.AllowedModels
@@ -230,7 +262,7 @@ func (m *Manager) buildDecisionInput(ctx context.Context, d config.DecisionConfi
 	// on the start path. Without a trusted snapshot the input carries no
 	// observations and the scenario's quota_unknown path applies.
 	if snap, ok := m.CachedQuota(); ok {
-		in.QuotaObservations = quotaObservationsFor(snap, cat, m.now(), m.quotaThresholds(), in.RestrictTo)
+		in.QuotaObservations = quotaObservationsFor(snap, m.now(), m.quotaThresholds(), in.RestrictTo)
 	}
 	return in, admissible, nil
 }
@@ -240,24 +272,16 @@ func (m *Manager) buildDecisionInput(ctx context.Context, d config.DecisionConfi
 // the mapping heuristic cannot vouch for (see groupForModel: only
 // gemini-family ids map to the one gemini group) send no observation; the
 // scenario's quota_unknown path covers them.
-func quotaObservationsFor(snap QuotaSnapshot, cat *decision.PolicyCatalog, now time.Time, th quotaThresholds, restrict []decision.Candidate) []decision.QuotaObservation {
-	admitted := make(map[string]string, len(restrict))
-	for _, c := range restrict {
-		admitted[c.ModelID] = c.Channel
-	}
-	var out []decision.QuotaObservation
-	for _, cand := range cat.Candidates {
-		channel, ok := admitted[cand.ModelID]
-		if !ok {
-			continue
-		}
+func quotaObservationsFor(snap QuotaSnapshot, now time.Time, th quotaThresholds, restrict []decision.Candidate) []decision.QuotaObservation {
+	out := make([]decision.QuotaObservation, 0, len(restrict))
+	for _, cand := range restrict {
 		idx, ok := groupForModel(snap.Groups, cand.ModelID)
 		if !ok {
 			continue
 		}
 		gq := groupQuota(snap.Groups[idx], now, th)
 		obs := decision.QuotaObservation{
-			Candidate:  decision.Candidate{ModelID: cand.ModelID, Channel: channel},
+			Candidate:  decision.Candidate{ModelID: cand.ModelID, Channel: cand.Channel},
 			Status:     decision.StatusAvailable,
 			Remaining:  gq.Remaining,
 			Unit:       "fraction",
@@ -278,7 +302,9 @@ func quotaObservationsFor(snap QuotaSnapshot, cat *decision.PolicyCatalog, now t
 }
 
 // decisionCatalogFlight is one in-progress catalog fetch that concurrent
-// callers share (mirrors quotaFlight: the lock never spans the network).
+// callers share (mirrors quotaFlight: the lock never spans the network, and
+// the result fields are written before done closes, so a woken follower
+// never reads a half-published answer).
 type decisionCatalogFlight struct {
 	done chan struct{}
 	cat  *decision.PolicyCatalog
@@ -289,7 +315,9 @@ type decisionCatalogFlight struct {
 // when the cache has expired. Concurrent callers join one fetch; a failed
 // fetch is remembered for the backoff window so a broken decision service is
 // not re-fetched per start, and within that window the last error answers
-// immediately.
+// immediately. The fetch runs on a context decoupled from the first caller's
+// cancelation (the per-request HTTP timeout still bounds it), so one
+// impatient caller cannot abort a fetch the others are waiting on.
 func (m *Manager) policyCatalog(ctx context.Context) (*decision.PolicyCatalog, error) {
 	m.decisionMu.Lock()
 	now := m.now()
@@ -316,7 +344,19 @@ func (m *Manager) policyCatalog(ctx context.Context) (*decision.PolicyCatalog, e
 	f := &decisionCatalogFlight{done: make(chan struct{})}
 	m.catalogInflight = f
 	m.decisionMu.Unlock()
-	cat, err := m.decisionClient.InspectPolicy(ctx)
+
+	fetchCtx := context.WithoutCancel(ctx)
+	var cat *decision.PolicyCatalog
+	var err error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				cat, err = nil, fmt.Errorf("inspect_policy panicked: %v", r)
+			}
+		}()
+		cat, err = m.decisionClient.InspectPolicy(fetchCtx)
+	}()
+
 	m.decisionMu.Lock()
 	if err == nil {
 		m.decisionCatalog = cat
@@ -328,8 +368,10 @@ func (m *Manager) policyCatalog(ctx context.Context) (*decision.PolicyCatalog, e
 	}
 	m.catalogInflight = nil
 	m.decisionMu.Unlock()
-	close(f.done)
+	// Publish the results before closing done: a woken follower must never
+	// observe the zero values (mirrors fetchQuota).
 	f.cat, f.err = cat, err
+	close(f.done)
 	return cat, err
 }
 

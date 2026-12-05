@@ -13,6 +13,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/tphakala/agy-mcp/v2/internal/config"
+	"github.com/tphakala/agy-mcp/v2/internal/decision"
 	"github.com/tphakala/agy-mcp/v2/internal/jobstore"
 	"github.com/tphakala/agy-mcp/v2/internal/policy"
 )
@@ -102,18 +103,18 @@ func newDecisionManager(t *testing.T, mode, onFailure, defaultModel string, allo
 	t.Helper()
 	srv := mcp.NewServer(&mcp.Implementation{Name: "fake-decision-service", Version: "0"}, nil)
 	objSchema := json.RawMessage(`{"type": "object"}`)
-	cap := &decideCapture{}
+	caps := &decideCapture{}
 	if decide != nil {
 		srv.AddTool(&mcp.Tool{Name: "decide", InputSchema: objSchema}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			var m map[string]any
 			if len(req.Params.Arguments) > 0 && json.Unmarshal(req.Params.Arguments, &m) == nil {
-				cap.recordDecide(m)
+				caps.recordDecide(m)
 			}
 			return decide(ctx, req)
 		})
 	}
 	srv.AddTool(&mcp.Tool{Name: "inspect_policy", InputSchema: objSchema}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		cap.recordInspect()
+		caps.recordInspect()
 		return catalogHandler()(ctx, req)
 	})
 	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server { return srv }, nil))
@@ -134,7 +135,7 @@ func newDecisionManager(t *testing.T, mode, onFailure, defaultModel string, allo
 			Timeout:   2 * time.Second,
 		},
 	})
-	return m, cap, ts.URL
+	return m, caps, ts.URL
 }
 
 func deadEndpoint() string {
@@ -145,8 +146,8 @@ func deadEndpoint() string {
 
 func decidedManager(t *testing.T, mode, onFailure, defaultModel string, allowed []string, decide func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error)) (*Manager, *decideCapture) {
 	t.Helper()
-	m, cap, _ := newDecisionManager(t, mode, onFailure, defaultModel, allowed, decide)
-	return m, cap
+	m, caps, _ := newDecisionManager(t, mode, onFailure, defaultModel, allowed, decide)
+	return m, caps
 }
 
 // seedQuota injects a gemini-family quota snapshot so decide inputs carry
@@ -197,7 +198,7 @@ func normalizeDecide(t *testing.T, m *Manager, req StartRequest) StartRequest {
 // audit trail, and pins keyModel to the caller-visible model that preceded
 // the decision. normalize itself must not decide.
 func TestApplyModelDecisionSuggestDecidesOmittedModel(t *testing.T) {
-	m, cap := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "gemini-4-hydrogen-xhigh", nil,
+	m, caps := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "gemini-4-hydrogen-xhigh", nil,
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return &mcp.CallToolResult{StructuredContent: decideAnswer("gemini-4-neon-xhigh", "GEMINI_SUB", nil)}, nil
 		})
@@ -230,15 +231,15 @@ func TestApplyModelDecisionSuggestDecidesOmittedModel(t *testing.T) {
 	if req.keyModel == nil || *req.keyModel != "gemini-4-hydrogen-xhigh" {
 		t.Fatalf("keyModel = %v, want the pre-decision default", req.keyModel)
 	}
-	if cap.decideCount() != 1 {
-		t.Fatalf("decide called %d times", cap.decideCount())
+	if caps.decideCount() != 1 {
+		t.Fatalf("decide called %d times", caps.decideCount())
 	}
 }
 
 // T2: suggest mode keeps a caller-pinned model and records why nothing was
 // consulted; the decide service is never called.
 func TestNormalizeSuggestKeepsExplicitModel(t *testing.T) {
-	m, cap := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", nil,
+	m, caps := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", nil,
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			t.Error("decide must not be called for a caller-pinned model in suggest mode")
 			return &mcp.CallToolResult{StructuredContent: decideAnswer("gemini-4-neon-xhigh", "GEMINI_SUB", nil)}, nil
@@ -256,8 +257,25 @@ func TestNormalizeSuggestKeepsExplicitModel(t *testing.T) {
 	if req.deferModelCheck {
 		t.Fatal("deferModelCheck set for a suggest run with a pinned model")
 	}
-	if cap.decideCount() != 0 {
-		t.Fatalf("decide called %d times", cap.decideCount())
+	if caps.decideCount() != 0 {
+		t.Fatalf("decide called %d times", caps.decideCount())
+	}
+	// The StartJob post-claim hook runs unconditionally, so it must be a
+	// no-op for a finalized model (audit R-01: without the deferModelCheck
+	// gate, suggest with an explicit model got decided and overridden on the
+	// real StartJob path). Red line: removing the gate in decideAndCheck.
+	decided, err := m.decideAndCheck(req)
+	if err != nil {
+		t.Fatalf("decideAndCheck on a finalized model: %v", err)
+	}
+	if decided.Model != "gemini-3.1-pro-high" {
+		t.Fatalf("decideAndCheck overwrote the caller's model with %q", decided.Model)
+	}
+	if decided.decision == nil || decided.decision.Degraded != decisionSkippedExplicit {
+		t.Fatalf("decision record = %+v, want the skipped-explicit reason preserved", decided.decision)
+	}
+	if caps.decideCount() != 0 {
+		t.Fatalf("decide called %d times on the post-claim path", caps.decideCount())
 	}
 }
 
@@ -265,7 +283,7 @@ func TestNormalizeSuggestKeepsExplicitModel(t *testing.T) {
 // caller's model rides as the decision's first preference. The operator's
 // DefaultModel must not bias an omitted-model decide (audit F-12).
 func TestApplyModelDecisionEnforceOverridesExplicitModel(t *testing.T) {
-	m, cap := decidedManager(t, config.DecisionModeEnforce, config.DecisionOnFailureDegraded, "", nil,
+	m, caps := decidedManager(t, config.DecisionModeEnforce, config.DecisionOnFailureDegraded, "", nil,
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return &mcp.CallToolResult{StructuredContent: decideAnswer("gemini-4-neon-xhigh", "GEMINI_SUB", nil)}, nil
 		})
@@ -276,7 +294,7 @@ func TestApplyModelDecisionEnforceOverridesExplicitModel(t *testing.T) {
 	if req.keyModel == nil || *req.keyModel != "gemini-3.1-pro-high" {
 		t.Fatalf("keyModel = %v, want the caller's model (identity unchanged by the decision)", req.keyModel)
 	}
-	in := cap.last()["input"].(map[string]any)
+	in := caps.last()["input"].(map[string]any)
 	prefs := in["preferences"].(map[string]any)
 	order := prefs["model_order"].([]any)
 	if len(order) != 1 || order[0] != "gemini-3.1-pro-high" {
@@ -287,7 +305,7 @@ func TestApplyModelDecisionEnforceOverridesExplicitModel(t *testing.T) {
 // An omitted model in suggest mode carries no preference at all: the
 // operator's DefaultModel is the degraded fallback, not a hint to the policy.
 func TestApplyModelDecisionSuggestOmittedSendsNoPreference(t *testing.T) {
-	m, cap := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "gemini-4-hydrogen-xhigh", nil,
+	m, caps := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "gemini-4-hydrogen-xhigh", nil,
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return &mcp.CallToolResult{StructuredContent: decideAnswer("gemini-4-neon-xhigh", "GEMINI_SUB", nil)}, nil
 		})
@@ -295,7 +313,7 @@ func TestApplyModelDecisionSuggestOmittedSendsNoPreference(t *testing.T) {
 	if req.Model != "gemini-4-neon-xhigh" {
 		t.Fatalf("Model = %q", req.Model)
 	}
-	in := cap.last()["input"].(map[string]any)
+	in := caps.last()["input"].(map[string]any)
 	if _, has := in["preferences"]; has {
 		t.Fatalf("preferences = %v, want none for an omitted model", in["preferences"])
 	}
@@ -337,12 +355,13 @@ func TestApplyModelDecisionNoWhitelistedRecommendationDegrades(t *testing.T) {
 }
 
 // T4c: the whitelist admits nothing the policy offers, so no decide is sent;
-// the failure semantics apply directly. (Refuse mode pins the path: under
-// degraded semantics the combo is unreachable — a fallback model inside the
-// whitelist would itself be a whitelisted catalog candidate when it comes
-// from the catalog.)
+// the failure semantics apply directly. Refuse mode pins the path. Under
+// degraded semantics the no-admissible branch is only reachable when the
+// degraded fallback (e.g. a DefaultModel that is not in the policy catalog)
+// itself fails CheckModelAllowed, which then refuses fail-closed with the
+// degrade reason attached.
 func TestApplyModelDecisionNoAdmissibleCandidateSkipsDecide(t *testing.T) {
-	m, cap := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureRefuse, "", []string{"claude-opus-5-5-high"},
+	m, caps := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureRefuse, "", []string{"claude-opus-5-5-high"},
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			t.Error("decide must not run when the whitelist admits no catalog candidate")
 			return &mcp.CallToolResult{StructuredContent: decideAnswer("glm5.3", "GLM_SUB", nil)}, nil
@@ -358,8 +377,8 @@ func TestApplyModelDecisionNoAdmissibleCandidateSkipsDecide(t *testing.T) {
 	if !strings.Contains(decideErr.Error(), "no whitelisted candidate") {
 		t.Fatalf("refusal = %v, want the no-admissible reason", decideErr)
 	}
-	if cap.decideCount() != 0 {
-		t.Fatalf("decide called %d times", cap.decideCount())
+	if caps.decideCount() != 0 {
+		t.Fatalf("decide called %d times", caps.decideCount())
 	}
 }
 
@@ -409,7 +428,7 @@ func TestApplyModelDecisionUnreachableServiceRefuses(t *testing.T) {
 // T6: the decide input carries the task, the whitelist-projected restriction
 // and fresh quota materials for the candidates the quota probe can vouch for.
 func TestApplyModelDecisionDecideInputMapping(t *testing.T) {
-	m, cap := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", []string{"gemini-4-neon-xhigh", "gemini-4-hydrogen-xhigh"},
+	m, caps := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", []string{"gemini-4-neon-xhigh", "gemini-4-hydrogen-xhigh"},
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return &mcp.CallToolResult{StructuredContent: decideAnswer("gemini-4-neon-xhigh", "GEMINI_SUB", nil)}, nil
 		})
@@ -418,7 +437,7 @@ func TestApplyModelDecisionDecideInputMapping(t *testing.T) {
 	if req.Model != "gemini-4-neon-xhigh" {
 		t.Fatalf("Model = %q", req.Model)
 	}
-	in := cap.last()["input"].(map[string]any)
+	in := caps.last()["input"].(map[string]any)
 	if in["task"] != "execute" {
 		t.Errorf("task = %v", in["task"])
 	}
@@ -444,7 +463,7 @@ func TestApplyModelDecisionDecideInputMapping(t *testing.T) {
 // T6b: an exhausted group reads as exhausted and keeps the zero remaining
 // serialized (audit F-08: omitempty dropped the exhausted signal).
 func TestApplyModelDecisionDecideInputQuotaExhausted(t *testing.T) {
-	m, cap := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", nil,
+	m, caps := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", nil,
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return &mcp.CallToolResult{StructuredContent: decideAnswer("gemini-4-neon-xhigh", "GEMINI_SUB", nil)}, nil
 		})
@@ -453,7 +472,7 @@ func TestApplyModelDecisionDecideInputQuotaExhausted(t *testing.T) {
 	if req.Model != "gemini-4-neon-xhigh" {
 		t.Fatalf("Model = %q", req.Model)
 	}
-	in := cap.last()["input"].(map[string]any)
+	in := caps.last()["input"].(map[string]any)
 	obs := in["quota_observations"].([]any)
 	if len(obs) == 0 {
 		t.Fatal("no quota observations")
@@ -496,6 +515,48 @@ func TestRequestKeyNilKeyModelFallsBack(t *testing.T) {
 	}
 }
 
+// Concurrent callers must join one catalog fetch: N goroutines on a cold
+// cache yield exactly one inspect_policy call, every caller gets a real
+// catalog (never the zero value), and the inflight slot is cleared. Red line
+// for audit R-02: publishing the flight after close(done) races and hands
+// followers a nil catalog; running the gate with -race catches the write.
+func TestPolicyCatalogConcurrentSingleFlight(t *testing.T) {
+	m, cap := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", nil,
+		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{StructuredContent: decideAnswer("gemini-4-neon-xhigh", "GEMINI_SUB", nil)}, nil
+		})
+	const callers = 10
+	cats := make([]*decision.PolicyCatalog, callers)
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			cat, err := m.policyCatalog(t.Context())
+			cats[i], errs[i] = cat, err
+		}(i)
+	}
+	wg.Wait()
+	for i := range callers {
+		if errs[i] != nil {
+			t.Fatalf("caller %d: %v", i, errs[i])
+		}
+		if cats[i] == nil || len(cats[i].Candidates) != 2 {
+			t.Fatalf("caller %d got catalog %+v, want the real catalog", i, cats[i])
+		}
+	}
+	if got := cap.inspectCount(); got != 1 {
+		t.Fatalf("inspect_policy calls = %d, want 1 (singleflight)", got)
+	}
+	m.decisionMu.Lock()
+	inflight := m.catalogInflight
+	m.decisionMu.Unlock()
+	if inflight != nil {
+		t.Error("catalogInflight not cleared after completion")
+	}
+}
+
 // T7 (audit F-07: the previous version of this test was a tautology): the
 // decision audit must survive the real store-to-Status path. Red line:
 // removing the Decision fill in Status turns this red.
@@ -528,11 +589,11 @@ func TestStatusCarriesDecisionFromStore(t *testing.T) {
 // reads as off, not as an empty mode name.
 func TestDoctorDecisionCheck(t *testing.T) {
 	off := newManager(t, managerOpts{stateDir: t.TempDir(), maxConcurrency: 4})
-	if got := off.checkDecision(context.Background()); got.Status != CheckPass || !strings.Contains(got.Detail, "off") || strings.Contains(got.Detail, "=;") {
+	if got := off.checkDecision(t.Context()); got.Status != CheckPass || !strings.Contains(got.Detail, "off") || strings.Contains(got.Detail, "=;") {
 		t.Fatalf("off check = %+v, want a passing disabled line without an empty mode", got)
 	}
 	m, _, _ := newDecisionManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", nil, nil)
-	if got := m.checkDecision(context.Background()); got.Status != CheckPass || !strings.Contains(got.Detail, "v1(h1)") {
+	if got := m.checkDecision(t.Context()); got.Status != CheckPass || !strings.Contains(got.Detail, "v1(h1)") {
 		t.Fatalf("enabled check = %+v, want a pass naming the policy label", got)
 	}
 	dead := newManager(t, managerOpts{
@@ -543,7 +604,7 @@ func TestDoctorDecisionCheck(t *testing.T) {
 			Scenario: "model_selection", Task: "execute", Timeout: time.Second,
 		},
 	})
-	if got := dead.checkDecision(context.Background()); got.Status != CheckFail {
+	if got := dead.checkDecision(t.Context()); got.Status != CheckFail {
 		t.Fatalf("unreachable check = %+v, want FAIL", got)
 	}
 }
@@ -552,7 +613,7 @@ func TestDoctorDecisionCheck(t *testing.T) {
 // fetch; past the TTL the next decide re-fetches. (Red line: removing the
 // cache check in policyCatalog turns the second assertion red.)
 func TestPolicyCatalogCachedWithinTTL(t *testing.T) {
-	m, cap := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", nil,
+	m, caps := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", nil,
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return &mcp.CallToolResult{StructuredContent: decideAnswer("gemini-4-neon-xhigh", "GEMINI_SUB", nil)}, nil
 		})
@@ -568,15 +629,15 @@ func TestPolicyCatalogCachedWithinTTL(t *testing.T) {
 	}
 	decided()
 	decided()
-	if cap.decideCount() != 2 || cap.inspectCount() != 1 {
-		t.Fatalf("decides=%d inspects=%d, want 2 decides on 1 catalog fetch", cap.decideCount(), cap.inspectCount())
+	if caps.decideCount() != 2 || caps.inspectCount() != 1 {
+		t.Fatalf("decides=%d inspects=%d, want 2 decides on 1 catalog fetch", caps.decideCount(), caps.inspectCount())
 	}
 	// Advance the clock past the TTL: the next decide must re-fetch.
 	m.decisionMu.Lock()
 	m.decisionCatalogUntil = m.now().Add(-time.Nanosecond)
 	m.decisionMu.Unlock()
 	decided()
-	if cap.inspectCount() != 2 {
-		t.Fatalf("inspects after TTL = %d, want a re-fetch", cap.inspectCount())
+	if caps.inspectCount() != 2 {
+		t.Fatalf("inspects after TTL = %d, want a re-fetch", caps.inspectCount())
 	}
 }

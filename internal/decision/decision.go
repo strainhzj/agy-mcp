@@ -21,13 +21,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"slices"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -260,8 +260,7 @@ func kindOf(err error) ErrorKind {
 // transport) keeps its kind and sanitized message; anything else is
 // classified by kindOf under the given fallback message.
 func classify(err error, fallbackMsg string) *Error {
-	var de *Error
-	if errors.As(err, &de) {
+	if de, ok := errors.AsType[*Error](err); ok {
 		return de
 	}
 	kind := kindOf(err)
@@ -272,8 +271,11 @@ func classify(err error, fallbackMsg string) *Error {
 }
 
 func isTransportTimeout(err error) bool {
-	var ue *url.Error
-	return errors.As(err, &ue) && ue.Timeout()
+	if ue, ok := errors.AsType[*url.Error](err); ok && ue.Timeout() {
+		return true
+	}
+	ne, ok := errors.AsType[net.Error](err)
+	return ok && ne.Timeout()
 }
 
 // Decide asks the scenario for one model decision under the client's policy
@@ -399,8 +401,11 @@ func firstText(res *mcp.CallToolResult) string {
 	for _, c := range res.Content {
 		if tc, ok := c.(*mcp.TextContent); ok {
 			t := tc.Text
-			if len(t) > 200 {
-				t = strings.ToValidUTF8(t[:200], string(unicode.ReplacementChar)) + "..."
+			// Cut on a rune boundary so a multi-byte character is dropped
+			// whole instead of split into an invalid sequence.
+			runes := []rune(t)
+			if len(runes) > 200 {
+				t = string(runes[:200]) + "..."
 			}
 			return t
 		}
@@ -471,6 +476,9 @@ func (a *authTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	// client refuses to follow them), so the header cannot leak to a
 	// redirected host either.
 	req := r.Clone(r.Context())
+	if req.Header == nil {
+		req.Header = make(http.Header)
+	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	base := a.base
 	if base == nil {
@@ -496,7 +504,7 @@ func readTokenFile(path string) (string, error) {
 	if err != nil {
 		return "", fail(KindToken, tokenMsg, fmt.Errorf("open %s: %w", path, err))
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	b, err := io.ReadAll(io.LimitReader(f, tokenMaxRead+1))
 	if err != nil {
 		return "", fail(KindToken, tokenMsg, fmt.Errorf("read %s: %w", path, err))

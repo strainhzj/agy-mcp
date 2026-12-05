@@ -27,33 +27,33 @@ func TestReadTokenFile(t *testing.T) {
 	if got, err := readTokenFile(write("valid", valid+"\n")); err != nil || got != valid {
 		t.Errorf("valid token: got %q, %v", got, err)
 	}
-	_, shortErr := readTokenFile(write("short", "too-short"))
-	var shortClass *Error
-	if !errors.As(shortErr, &shortClass) || shortClass.Kind != KindToken {
-		t.Fatalf("short token: err = %v, want a KindToken error", shortErr)
+	_, err := readTokenFile(write("short", "too-short"))
+	cls, ok := errors.AsType[*Error](err)
+	if !ok || cls.Kind != KindToken {
+		t.Fatalf("short token: err = %v, want a KindToken error", err)
 	}
-	if strings.Contains(shortErr.Error(), dir) {
-		t.Errorf("sanitized message leaked the path: %v", shortErr)
+	if strings.Contains(cls.Error(), dir) {
+		t.Errorf("sanitized message leaked the path: %v", cls)
 	}
-	if !strings.Contains(shortClass.Unwrap().Error(), "32..4096") {
-		t.Errorf("detail = %v, want the length refusal", shortClass.Unwrap())
+	if !strings.Contains(cls.Unwrap().Error(), "32..4096") {
+		t.Errorf("detail = %v, want the length refusal", cls.Unwrap())
 	}
-	_, binaryErr := readTokenFile(write("binary", string([]byte{0x00, 0x01})+strings.Repeat("a", 40)))
-	var binaryClass *Error
-	if !errors.As(binaryErr, &binaryClass) || binaryClass.Kind != KindToken {
-		t.Fatalf("binary token: err = %v, want a KindToken error", binaryErr)
+	_, err = readTokenFile(write("binary", string([]byte{0x00, 0x01})+strings.Repeat("a", 40)))
+	cls, ok = errors.AsType[*Error](err)
+	if !ok || cls.Kind != KindToken {
+		t.Fatalf("binary token: err = %v, want a KindToken error", err)
 	}
-	if !strings.Contains(binaryClass.Unwrap().Error(), "non-printable") {
-		t.Errorf("detail = %v, want the charset refusal", binaryClass.Unwrap())
+	if !strings.Contains(cls.Unwrap().Error(), "non-printable") {
+		t.Errorf("detail = %v, want the charset refusal", cls.Unwrap())
 	}
-	_, absentErr := readTokenFile(filepath.Join(dir, "absent"))
-	var absentClass *Error
-	if !errors.As(absentErr, &absentClass) || absentClass.Kind != KindToken {
-		t.Fatalf("missing file: err = %v, want a KindToken error", absentErr)
+	_, err = readTokenFile(filepath.Join(dir, "absent"))
+	cls, ok = errors.AsType[*Error](err)
+	if !ok || cls.Kind != KindToken {
+		t.Fatalf("missing file: err = %v, want a KindToken error", err)
 	}
-	_, oversizeErr := readTokenFile(write("oversize", strings.Repeat("a", tokenMaxRead+1)))
-	var oversizeClass *Error
-	if !errors.As(oversizeErr, &oversizeClass) || oversizeClass.Kind != KindToken {
-		t.Fatalf("oversize file: err = %v, want a KindToken error", oversizeErr)
+	_, err = readTokenFile(write("oversize", strings.Repeat("a", tokenMaxRead+1)))
+	cls, ok = errors.AsType[*Error](err)
+	if !ok || cls.Kind != KindToken {
+		t.Fatalf("oversize file: err = %v, want a KindToken error", err)
 	}
 }

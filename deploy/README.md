@@ -143,6 +143,21 @@ replies are accepted as established traffic). Run as root:
 
     sudo ./setup-pi-local-root.sh /sys/fs/cgroup/agy-pi-review <run-user> 3128
 
+The script and its environment variables (`PI_SETUP_ALLOW_TCP`, a
+comma-separated outbound port list; `PI_SETUP_DST`, pin the allowed TCP
+destination to the proxy host; `PI_SETUP_TABLE`, one nft table per
+instance; `PI_SETUP_MEM_MAX`/`PI_SETUP_CPU_MAX`/`PI_SETUP_PIDS_MAX`, the
+subtree limits; `PI_SETUP_DRY_RUN=1`, parse the ruleset with nft --check
+and exit) need a container that grants `CAP_SYS_ADMIN` (cgroup remount),
+`CAP_NET_ADMIN` (nftables), an unwrapped `/sys/fs/cgroup` cgroup2 mount
+with the `memory`, `cpu` and `pids` controllers available, and the
+`mountpoint` utility. Known container residuals: `udp dport 53` is open
+to any destination (the deployment itself talks to the proxy by IP
+literal, so pin or drop the rule if that matters to you), and the cgroup
+enrollment steps assume the container's `/sys/fs/cgroup` is the hierarchy
+root the socket match counts levels from — on cgroup-namespaced runtimes
+the delegation and level derivation need rework before real use.
+
 Preflight the ruleset first (real kernel nft --check; creates and removes
 the empty target subtree because the kernel validates cgroup paths in
 check mode, touches nothing else; useful before a deployment and after

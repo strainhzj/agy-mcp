@@ -64,6 +64,29 @@ if [ -z "$DRY_RUN" ]; then
 fi
 id "$RUN_USER" >/dev/null || die "user $RUN_USER does not exist"
 
+# Validate CG's position under the cgroup2 root BEFORE any mutation (the
+# order matters: the cgroup block below mkdirs, writes limits into and
+# chowns "$CG", so a bad argument must die here rather than act first and
+# validate later).
+# Both the level and the path of a socket cgroupv2 match are relative to the
+# cgroup2 mount root, so both derive from CG's position under the asserted
+# mountpoint: a hardcoded level silently misses any nested subtree, and a
+# basename mismatches once the subtree is nested (or collides with a
+# same-named directory elsewhere).
+CG_ROOT=/sys/fs/cgroup
+case "$CG" in
+    "") die "cgroup path is empty" ;;
+    "$CG_ROOT") die "cgroup $CG is the cgroup2 root; the egress whitelist needs a subtree" ;;
+    "$CG_ROOT"/*) ;;
+    *) die "cgroup $CG is not under the cgroup2 root $CG_ROOT" ;;
+esac
+# Normalize trailing slashes: they would otherwise inflate the level count
+# and produce a path nft cannot match.
+while [ "${CG%/}" != "$CG" ]; do CG=${CG%/}; done
+CG_REL=${CG#"$CG_ROOT"/}
+[ -n "$CG_REL" ] || die "cgroup $CG is the cgroup2 root; the egress whitelist needs a subtree"
+LVL=$(printf '%s' "$CG_REL" | awk '{ n = 1; for (i = 1; i <= length($0); i++) if (substr($0, i, 1) == "/") n++; print n }')
+
 if [ -z "$DRY_RUN" ]; then
 # --- cgroup subtree with limits -------------------------------------------
 mountpoint -q /sys/fs/cgroup || die "/sys/fs/cgroup is not a mountpoint"
@@ -96,29 +119,19 @@ fi
 # The shape is: accept the instance's own established/related traffic (its
 # HTTP replies leave from the same cgroup and are otherwise dropped by the
 # final rule), accept exactly the outbound it needs, then drop everything
-# else it sends. UDP 53 stays open for resolver traffic; when ALLOW_DST
-# names the egress peer, TCP is further pinned to that address. A separate
-# IPv6 drop is unnecessary: the final rule is family inet, which already
-# matches IPv6, and with ALLOW_DST set the TCP accept is ip daddr only, so
-# IPv6 egress falls through to the drop.
-# Both the level and the path of a socket cgroupv2 match are relative to the
-# cgroup2 mount root, so both derive from CG's position under the asserted
-# mountpoint: a hardcoded level silently misses any nested subtree, and a
-# basename mismatches once the subtree is nested (or collides with a
-# same-named directory elsewhere).
-CG_ROOT=/sys/fs/cgroup
-case "$CG" in
-    "") die "cgroup path is empty" ;;
-    "$CG_ROOT") die "cgroup $CG is the cgroup2 root; the egress whitelist needs a subtree" ;;
-    "$CG_ROOT"/*) ;;
-    *) die "cgroup $CG is not under the cgroup2 root $CG_ROOT" ;;
-esac
-# Normalize trailing slashes: they would otherwise inflate the level count
-# and produce a path nft cannot match.
-while [ "${CG%/}" != "$CG" ]; do CG=${CG%/}; done
-CG_REL=${CG#"$CG_ROOT"/}
-[ -n "$CG_REL" ] || die "cgroup $CG is the cgroup2 root; the egress whitelist needs a subtree"
-LVL=$(printf '%s' "$CG_REL" | awk '{ n = 1; for (i = 1; i <= length($0); i++) if (substr($0, i, 1) == "/") n++; print n }')
+# else it sends. UDP 53 stays open for resolver traffic (unpinned: it
+# reaches any destination over UDP/53 and both IP families; the deployment
+# talks to the model proxy by IP literal, so nothing here needs DNS, and a
+# stricter deployment should pin ip daddr or drop this rule); when
+# ALLOW_DST names the egress peer, TCP is further pinned to that address.
+# A separate IPv6 drop is unnecessary: the final rule is family inet, which
+# already matches IPv6, and with ALLOW_DST set the TCP accept is ip daddr
+# only, so IPv6 egress falls through to the drop.
+# Known container caveat (see deploy/README.md): the cgroup block above was
+# written for a privileged container whose /sys/fs/cgroup IS the hierarchy
+# root it enrolls into; on cgroup-namespaced runtimes the controller and
+# delegation steps and the socket cgroupv2 level derivation need rework
+# before this path is usable.
 case "$ALLOW_TCP" in
     *,*) PORT_MATCH="{ $ALLOW_TCP }" ;;
     *)   PORT_MATCH="$ALLOW_TCP" ;;

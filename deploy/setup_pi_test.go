@@ -72,6 +72,14 @@ func TestSetupPiLocalRootRulesetShape(t *testing.T) {
 	if accept == -1 || drop == -1 || accept > drop {
 		t.Errorf("established accept must precede the cgroup drop (accept=%d drop=%d)", accept, drop)
 	}
+	// Order: the CG validation must precede the cgroup mutation block, or a
+	// bad argument (the hierarchy root itself, say) would mkdir, write limits
+	// and chown first and only then die.
+	validate := strings.Index(s, `case "$CG" in`)
+	mutate := strings.Index(s, `mkdir -p "$CG"`)
+	if validate == -1 || mutate == -1 || validate > mutate {
+		t.Errorf("CG validation must precede the cgroup mutation (validate=%d mutate=%d)", validate, mutate)
+	}
 	// The dry-run path must exit before the live table replacement and the
 	// apply, and the cgroup mutation must be skipped under dry-run.
 	for _, pair := range [][2]string{

@@ -91,6 +91,48 @@ PI_SESSION_OUT_SIZE="${PI_SESSION_OUT_SIZE:-128MiB}"
 # script on hosts without systemd; unset keeps upstream behavior.
 PI_CGROUP="${PI_CGROUP:-}"
 
+# Model-decision routing (agy-mcp AGY_MCP_MODEL_DECISION). off keeps upstream
+# behavior and exports no topology; suggest/enforce require the endpoint and a
+# bearer-token file, staged 0400 into the namespace for the server process
+# only (the worker env whitelist below never carries it).
+AGY_MCP_MODEL_DECISION="${AGY_MCP_MODEL_DECISION:-off}"
+AGY_MCP_MODEL_DECISION_ON_FAILURE="${AGY_MCP_MODEL_DECISION_ON_FAILURE:-degraded}"
+AGY_MCP_DECISION_ENDPOINT="${AGY_MCP_DECISION_ENDPOINT:-}"
+AGY_MCP_DECISION_TOKEN_FILE="${AGY_MCP_DECISION_TOKEN_FILE:-}"
+AGY_MCP_DECISION_POLICY_ID="${AGY_MCP_DECISION_POLICY_ID:-agy-model-selection}"
+AGY_MCP_DECISION_SCENARIO="${AGY_MCP_DECISION_SCENARIO:-model_selection}"
+AGY_MCP_DECISION_TASK="${AGY_MCP_DECISION_TASK:-execute}"
+AGY_MCP_DECISION_TIMEOUT="${AGY_MCP_DECISION_TIMEOUT:-5s}"
+case "$AGY_MCP_MODEL_DECISION" in
+    off|suggest|enforce) ;;
+    *) die "AGY_MCP_MODEL_DECISION must be off, suggest or enforce" ;;
+esac
+case "$AGY_MCP_MODEL_DECISION_ON_FAILURE" in
+    degraded|refuse) ;;
+    *) die "AGY_MCP_MODEL_DECISION_ON_FAILURE must be degraded or refuse" ;;
+esac
+case "$AGY_MCP_DECISION_TASK" in
+    plan|review_code|review_plan|execute|investigate) ;;
+    *) die "AGY_MCP_DECISION_TASK must be one of the model_selection scenario tasks" ;;
+esac
+# These values are baked single-quoted into the generated launch script; a
+# single quote in any of them would break out of that quoting, so refuse it
+# here where the operator is looking.
+for v in "$AGY_MCP_DECISION_ENDPOINT" "$AGY_MCP_DECISION_POLICY_ID" "$AGY_MCP_DECISION_SCENARIO" "$AGY_MCP_DECISION_TASK" "$AGY_MCP_DECISION_TIMEOUT"; do
+    case "$v" in
+        *"'"*) die "decision settings must not contain single quotes" ;;
+    esac
+done
+if [ "$AGY_MCP_MODEL_DECISION" != off ]; then
+    case "$AGY_MCP_DECISION_ENDPOINT" in
+        http://*|https://*) ;;
+        *) die "AGY_MCP_MODEL_DECISION=$AGY_MCP_MODEL_DECISION requires AGY_MCP_DECISION_ENDPOINT (an http(s) URL)" ;;
+    esac
+    [ -n "$AGY_MCP_DECISION_TOKEN_FILE" ] || die "AGY_MCP_MODEL_DECISION=$AGY_MCP_MODEL_DECISION requires AGY_MCP_DECISION_TOKEN_FILE"
+    [ -f "$AGY_MCP_DECISION_TOKEN_FILE" ] || die "AGY_MCP_DECISION_TOKEN_FILE $AGY_MCP_DECISION_TOKEN_FILE does not exist"
+    [ -s "$AGY_MCP_DECISION_TOKEN_FILE" ] || die "AGY_MCP_DECISION_TOKEN_FILE $AGY_MCP_DECISION_TOKEN_FILE is empty"
+fi
+
 # Locale and timezone are baked into the generated scripts, so their values
 # must be ones a single-quoted shell string can carry safely; anything odd
 # falls back to a safe default instead of reaching the sandbox.
@@ -357,6 +399,14 @@ chmod 700 "$stage" "$stage/bin" "$stage/run-control"
 cp "$manifest_file" "$stage/project-manifest.json"
 chmod 400 "$stage/project-manifest.json"
 
+# Decision-service bearer token: staged for the server process only, like the
+# control token. The worker namespaces mount no control-plane view and their
+# env is rebuilt from a whitelist, so this file and its path never reach agy.
+if [ "$AGY_MCP_MODEL_DECISION" != off ]; then
+    cp "$AGY_MCP_DECISION_TOKEN_FILE" "$stage/decision-token"
+    chmod 400 "$stage/decision-token"
+fi
+
 # Pin the binaries at launch time: the worker view mounts the real agy at a
 # fixed path, and a host-side upgrade mid-run cannot swap binaries under the
 # sandbox (the supervisor is the same server binary re-executed).
@@ -539,6 +589,20 @@ chmod 555 "$stage/bin/agy-wrapped"
     printf "export AGY_MCP_SYNC_WAIT_CAP='%s'\n" "$PI_SYNC_WAIT_CAP"
     printf 'export AGY_MCP_REQUIRE_HTTP_TOKEN=true\n'
     printf 'export AGY_MCP_HTTP_TOKEN="$(cat /stage/run-control/token)"\n'
+    # Model-decision routing. Mode and failure semantics are always exported
+    # (the server validates them); the endpoint, token and policy settings
+    # only when routing is on, so an off deployment carries no decision
+    # topology in the environment at all.
+    printf "export AGY_MCP_MODEL_DECISION='%s'\n" "$AGY_MCP_MODEL_DECISION"
+    printf "export AGY_MCP_MODEL_DECISION_ON_FAILURE='%s'\n" "$AGY_MCP_MODEL_DECISION_ON_FAILURE"
+    if [ "$AGY_MCP_MODEL_DECISION" != off ]; then
+        printf "export AGY_MCP_DECISION_ENDPOINT='%s'\n" "$AGY_MCP_DECISION_ENDPOINT"
+        printf 'export AGY_MCP_DECISION_TOKEN_FILE=/stage/decision-token\n'
+        printf "export AGY_MCP_DECISION_POLICY_ID='%s'\n" "$AGY_MCP_DECISION_POLICY_ID"
+        printf "export AGY_MCP_DECISION_SCENARIO='%s'\n" "$AGY_MCP_DECISION_SCENARIO"
+        printf "export AGY_MCP_DECISION_TASK='%s'\n" "$AGY_MCP_DECISION_TASK"
+        printf "export AGY_MCP_DECISION_TIMEOUT='%s'\n" "$AGY_MCP_DECISION_TIMEOUT"
+    fi
     printf 'export AGY_MCP_AGY_PATH=/stage/bin/agy-wrapped\n'
     printf 'exec /stage/bin/agy-mcp -http "%s"\n' "$PI_LISTEN_ADDR"
 } > "$stage/launch.sh"

@@ -44,6 +44,12 @@ type FakeAgy struct {
 	// escalation after killGrace. Mutually exclusive with the output fields (the
 	// process never reaches them).
 	IgnoreSIGTERM bool
+	// PidFile, when set, receives the fake's own PID as its first action, so a
+	// test can signal the supervised child directly. This reproduces external
+	// terminations whose delivery to agy is decoupled from the supervisor's own
+	// signal handling (the systemd control-group stop shape) without needing to
+	// race two signals in the test itself.
+	PidFile string
 
 	// ConversationID overrides the conversation id in the emitted events.
 	// Defaults to defaultFakeConversationID.
@@ -504,8 +510,8 @@ func WriteFakeAgy(t *testing.T, cfg FakeAgy) string {
 		// combinations) so a test that sets both fails loudly rather than passing
 		// while silently exercising none of the output it staged.
 		if cfg.Stdout != "" || cfg.Stderr != "" || cfg.Status != "" || cfg.ResultError != "" || len(cfg.DeniedActions) != 0 ||
-			cfg.OmitResult || cfg.StreamChunks != 0 || len(cfg.Models) != 0 || len(cfg.Agents) != 0 || cfg.ProjectDir != "" || len(cfg.ProjectAgents) != 0 || len(cfg.Usage) != 0 || cfg.UsageRaw != "" {
-			t.Fatal("FakeAgy.IgnoreSIGTERM is mutually exclusive with the output fields (Stdout, Stderr, Status, ResultError, DeniedActions, OmitResult, StreamChunks, Models, Agents, ProjectDir, ProjectAgents, Usage, UsageRaw): the hang-forever script never reaches them")
+			cfg.OmitResult || cfg.StreamChunks != 0 || len(cfg.Models) != 0 || len(cfg.Agents) != 0 || cfg.ProjectDir != "" || len(cfg.ProjectAgents) != 0 || len(cfg.Usage) != 0 || cfg.UsageRaw != "" || cfg.PidFile != "" {
+			t.Fatal("FakeAgy.IgnoreSIGTERM is mutually exclusive with the output fields (Stdout, Stderr, Status, ResultError, DeniedActions, OmitResult, StreamChunks, Models, Agents, ProjectDir, ProjectAgents, Usage, UsageRaw, PidFile): the hang-forever script never reaches them")
 		}
 		// Trap and ignore SIGTERM, then loop forever. The inner sleep is killed by
 		// the supervisor's group SIGTERM, but bash ignores it and restarts the
@@ -549,11 +555,13 @@ func WriteFakeAgy(t *testing.T, cfg FakeAgy) string {
 		t.Fatalf("write fake agy usage envelope: %v", err)
 	}
 	script := fmt.Sprintf(`#!/usr/bin/env bash
-%ssleep %.3f
+%spidfile=%q
+if [ -n "$pidfile" ]; then printf '%%s\n' "$$" > "$pidfile"; fi
+sleep %.3f
 cat %q
 cat %q 1>&2
 exit %d
-`, cfg.subcommandPreamble(modelsPath, agentsPath, projectAgentsPath, usagePath, errPath), cfg.Sleep.Seconds(), outPath, errPath, cfg.Exit)
+`, cfg.subcommandPreamble(modelsPath, agentsPath, projectAgentsPath, usagePath, errPath), cfg.PidFile, cfg.Sleep.Seconds(), outPath, errPath, cfg.Exit)
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake agy: %v", err)
 	}

@@ -12,3 +12,8 @@ import "os/exec"
 // resolveExitCode's overrides before this is consulted, so reaching here means a
 // genuine abnormal exit that must be reported as a failure, not a clean cancel.
 func signalExitCode(_ *exec.ExitError) int { return 1 }
+
+// sigtermDeath stub: Windows has no signal-delivered death (the exit status is an
+// unsigned 32-bit value) and no external SIGTERM concept at all, so the run
+// classification's external-termination recheck must never fire on this platform.
+func sigtermDeath(_ *exec.ExitError) bool { return false }

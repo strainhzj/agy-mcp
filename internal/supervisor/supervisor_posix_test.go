@@ -90,6 +90,108 @@ func TestSupervisorExternalTermLeavesSentinelAbsent(t *testing.T) {
 	}
 }
 
+// TestSupervisorAgySIGTERMDeathWithoutCancelSentinelLeavesSentinelAbsent is the
+// F-08 race pinned deterministically. A systemd stop SIGTERMs the whole control
+// group at once, so agy can be reaped BEFORE the supervisor has classified the
+// same signal: externalStop then never closes, and the old classification fell
+// through to resolveExitCode(143) and misreported the infrastructure stop as a
+// cancelled job. Here the test delivers the SIGTERM straight to the fake agy
+// (its pid comes from the PidFile the script writes) and never signals the
+// supervisor, which is exactly the losing interleaving without having to race
+// two signals. The exit-code sentinel must stay absent so the manager's restore
+// classifies the job as interrupted, never as a fabricated cancel. This test
+// goes red on the pre-fix classification (it wrote ExitSIGTERM), on removing
+// the sigtermDeath condition, and on a sigtermDeath stub that returns false.
+func TestSupervisorAgySIGTERMDeathWithoutCancelSentinelLeavesSentinelAbsent(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "agy.pid")
+	agy := testutil.WriteFakeAgy(t, testutil.FakeAgy{Sleep: 600 * time.Millisecond, PidFile: pidFile})
+	writeMeta(t, dir, jobstore.Meta{
+		ID: "j", AgyPath: agy, Args: []string{"-p", "x"},
+		StartedAt: time.Now(), Timeout: time.Minute,
+	})
+	errCh := make(chan error, 1)
+	go func() { errCh <- Run(dir) }()
+	waitForCaptureFiles(t, dir)
+	pid := waitForPIDFile(t, pidFile)
+	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+		t.Fatalf("signal fake agy: %v", err)
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after agy died by SIGTERM")
+	}
+	if _, err := os.ReadFile(jobstore.ExitCodePath(dir)); !os.IsNotExist(err) {
+		t.Fatalf("exit_code must be absent when agy died by an external SIGTERM with no cancel sentinel (restore decides interrupted), got err=%v", err)
+	}
+}
+
+// TestSupervisorAgySIGTERMDeathWithCancelSentinelStillWritesSIGTERM pins the
+// discriminator direction of the F-08 recheck: a SIGTERM death with the cancel
+// sentinel present on disk is a manager cancel, even when the supervisor itself
+// was never signaled to observe the cancel channel (the sentinel is written
+// before the manager's signal, so its presence is the ground truth). The exit
+// code must still be ExitSIGTERM (cancelled). This goes red on the over-broad
+// fix that returns nil for every unflagged SIGTERM death without checking the
+// sentinel file.
+func TestSupervisorAgySIGTERMDeathWithCancelSentinelStillWritesSIGTERM(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "agy.pid")
+	agy := testutil.WriteFakeAgy(t, testutil.FakeAgy{Sleep: 600 * time.Millisecond, PidFile: pidFile})
+	writeMeta(t, dir, jobstore.Meta{
+		ID: "j", AgyPath: agy, Args: []string{"-p", "x"},
+		StartedAt: time.Now(), Timeout: time.Minute,
+	})
+	if err := jobstore.WriteCancelDir(dir); err != nil {
+		t.Fatalf("write cancel sentinel: %v", err)
+	}
+	errCh := make(chan error, 1)
+	go func() { errCh <- Run(dir) }()
+	waitForCaptureFiles(t, dir)
+	pid := waitForPIDFile(t, pidFile)
+	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+		t.Fatalf("signal fake agy: %v", err)
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after agy died by SIGTERM")
+	}
+	code, err := os.ReadFile(jobstore.ExitCodePath(dir))
+	if err != nil {
+		t.Fatalf("exit_code must be written for a cancel-gone job even when the supervisor missed the signal, got err=%v", err)
+	}
+	if got := strings.TrimSpace(string(code)); got != strconv.Itoa(jobstore.ExitSIGTERM) {
+		t.Fatalf("exit_code = %q, want %d (manager cancel with the sentinel present)", got, jobstore.ExitSIGTERM)
+	}
+}
+
+// waitForPIDFile blocks until the fake agy has written its pid, so the test can
+// signal the supervised child directly.
+func waitForPIDFile(t *testing.T, path string) int {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		data, err := os.ReadFile(path)
+		if err == nil {
+			pid, convErr := strconv.Atoi(strings.TrimSpace(string(data)))
+			if convErr == nil && pid > 0 {
+				return pid
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("fake agy never wrote its pid file")
+	return 0
+}
+
 // waitForCaptureFiles blocks until the supervisor has created the out/err
 // capture files, the documented readiness barrier: once they exist, the
 // cancel handling is armed and a signal can be delivered safely.

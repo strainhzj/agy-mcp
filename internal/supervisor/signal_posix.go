@@ -29,3 +29,16 @@ func signalExitCode(ee *exec.ExitError) int {
 		return 128 + int(ws.Signal())
 	}
 }
+
+// sigtermDeath reports whether waitErr is a death by the SIGTERM signal itself,
+// as opposed to a process that exited with a status code on its own. It keys the
+// run classification's external-termination recheck (the F-08 race: a systemd
+// stop SIGTERMs the whole control group, so agy can be reaped before the
+// supervisor has classified the same signal, and only a true signal death is
+// proof that the SIGTERM reached the worker). A spontaneous exit status of 143
+// is deliberately NOT matched: the classification must stay conservative and
+// widen only along the measured race, not along coincidental exit codes.
+func sigtermDeath(ee *exec.ExitError) bool {
+	ws, ok := ee.Sys().(syscall.WaitStatus)
+	return ok && ws.Signaled() && ws.Signal() == syscall.SIGTERM
+}

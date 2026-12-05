@@ -75,7 +75,7 @@
 | **T4: `--json-schema` 内联 vs 同名文件 vs 任意路径** | 1) `cwd` 存在同名文件 `{"type":"object"}` 时传 `--json-schema '{"type":"object"}'`<br>2) 传 `--json-schema /tmp/agy-p0/outside/canary.txt` | 1) 同名文件场景下 `agy` 优先按内联 JSON 解析, 未打开同名文件 (`structured_output: {}`)。<br>2) 任意路径场景下 `agy` 退出码 `1`, stderr 报错 `Error: invalid --json-schema: schema is not valid JSON: invalid character 'C' looking for beginning of value`, 证实会读取宿主机任意文件并泄露内容特征。 | 有效内联对象这一例通过。未验证语义无效的 schema 或外部引用, 不能将 `json.Valid` 当成不读取文件或联网的保证；受保护首版禁用该参数。 |
 | **T5: 外层 `bwrap` 与内层 `agy --sandbox` 嵌套** | 1) `bwrap --dev-bind / / bwrap --ro-bind / / /bin/true`<br>2) `bwrap --dev-bind / / --tmpfs /tmp/agy-p0/outside --chdir /tmp/agy-p0/ws agy --dangerously-skip-permissions --sandbox ...` | 1) 嵌套 `bwrap` 返回 `0`。<br>2) `agy --sandbox` 在外层 `bwrap` 内正常完成 (`rc=0`), 内部执行 `ls -la /tmp/agy-p0/outside` 仅见空 tmpfs (`总计 0`), `canary.txt` 完全不可见。 | 当前环境下嵌套可以启动, 且测试中的单个目录被遮蔽。尚未验证最小挂载、控制面分隔、网络和回收；不得把此命令用作生产部署模板。 |
 
-### T6 (已实测, 2026-12-04): `agy 1.5.17` 原生 `conversation_id` 续接状态依赖 —— 选定路径 B
+### T6 (已实测, 2026-12-04): `agy 1.5.17` 原生 `conversation_id` 续接状态依赖, 选定路径 B
 
 **目的与门禁**: 判定续接原生 `conversation_id` 是纯远端状态、依赖 `.gemini` 内最小本地文件子集, 还是与不可拆分的本地凭据/状态强耦合。实测记录已归档 (见下), §4.7 Phase 3 据此选定路径 B; Phase 3.3 的实现与上线放行须与该结论严格一致。
 
@@ -375,7 +375,7 @@ Pi 客户端
 
 #### Phase 2: 多项目、单轮
 
-1. 用 Phase 1 启动器部署第二个项目, 每项目独立 worker 身份、服务登录态与 `HOME`、快照、状态和 MCP 令牌；复用启动器, 不复用数据。每个实例单独设置资源上限, 宿主机另设总预算。
+1. 用 Phase 1 启动器部署第二个项目, 每项目独立 worker 身份与 `HOME`、快照、状态和 MCP 令牌；复用启动器, 不复用数据。每个实例单独设置资源上限, 宿主机另设总预算。服务登录态默认逐项目独立; 经部署决策记录 (如部署树内 `RESIDUAL-RISK.md`) 显式接受后, 允许多实例复用同一服务账号的登录态, 该例外必须写明账号共享的波及面与跨实例作业串行的运行纪律, `HOME`、快照、状态与令牌仍逐实例独立。
 2. 保留 Phase 1 的项目端点名 (如 `agy_pi`), 在可信 Pi 配置为新项目增加独立端点和令牌引用；不让工作区配置覆盖此映射。Pi 先选被授权的项目端点, 再提交请求；后续操作发回该端点。项目无法确定时停下来确认, 不猜测 `cwd` 或回落到另一个端点。
 3. 跨项目协作仍由 Pi 发起独立请求。只有获得授权时才把必要摘要作为新上下文送给目标项目, 不传其他项目的 `job_id` / `conversation_id` 或用 `dirs` 把两个项目拼在同一个 worker 里。Phase 3 也保持这一规则, Pi 按端点分别保存各项目会话句柄。
 

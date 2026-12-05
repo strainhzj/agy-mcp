@@ -14,6 +14,7 @@ import (
 	"github.com/tphakala/agy-mcp/v2/internal/jobstore"
 	"github.com/tphakala/agy-mcp/v2/internal/policy"
 	"github.com/tphakala/agy-mcp/v2/internal/proc"
+	"github.com/tphakala/agy-mcp/v2/internal/streamjson"
 )
 
 // policyRoot returns an existing canonical directory to serve as the
@@ -801,6 +802,43 @@ func TestProtectedInterruptedPartialIsReportedFailed(t *testing.T) {
 	}
 	if ust.State != StateDone || !ust.Partial {
 		t.Fatalf("upstream interrupted = %s/%v, want the upstream done+partial", ust.State, ust.Partial)
+	}
+}
+
+// TestProtectedInterruptedPartialKeepsOwnFailureReason pins the guard on the
+// Phase 1 relabel: a supervisor-dead job whose result payload already derived
+// a failure with its own reason (here denied_actions, #244, which fails as
+// agy_error and keeps its text partial) keeps that reason. The relabel exists
+// for the reason-less partial shape only; without the FailureReason == ""
+// guard it would overwrite the payload's true reason with interrupted. Delete
+// the guard in status.go and this goes red.
+func TestProtectedInterruptedPartialKeepsOwnFailureReason(t *testing.T) {
+	root, _ := policyRoot(t)
+	m := newManager(t, managerOpts{pol: restrictedPol(root), projectID: "p", instanceID: "i"})
+	dir, err := m.store.Create(jobstore.Meta{ID: "dead-denied", StartedAt: time.Now().Add(-time.Minute), BootID: "old-boot", Cwd: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeOwnershipFingerprint(t, dir, "p", "i", "")
+	// MEASURED shape (agy 1.5.16, request-review mode): SUCCESS payload with
+	// text and denied_actions, derived as failed/agy_error and partial.
+	writeResultPayload(t, dir, streamjson.Result{
+		Status:        streamjson.StatusSuccess,
+		Response:      "I'll run the tests now.",
+		DeniedActions: []streamjson.DeniedAction{{Action: "command", DisplayName: "Bash"}},
+	})
+	st, err := m.Status("dead-denied")
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if st.State != StateFailed || st.FailureReason != ReasonAgyError {
+		t.Fatalf("payload-backed failure relabeled: %s/%s, want failed/%s", st.State, st.FailureReason, ReasonAgyError)
+	}
+	if !st.Partial || !strings.Contains(st.Error, "Bash") {
+		t.Fatalf("payload-backed failure lost its denial text or partial flag: %+v", st)
+	}
+	if strings.Contains(st.Error, "supervisor exited before") {
+		t.Fatalf("the interruption relabel overwrote the payload's own error: %q", st.Error)
 	}
 }
 

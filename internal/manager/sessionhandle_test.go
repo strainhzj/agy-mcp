@@ -282,6 +282,28 @@ func TestSessionGCRemovesExpiredKeepsLive(t *testing.T) {
 	}
 }
 
+// TestSessionGCKeepsSupersededSnapshotHandle pins the fingerprint skip in
+// gcExpiredSessions: an expired record whose snapshot fingerprint differs from
+// this deployment's is kept, not reaped. §5.E promises that a redeployed
+// snapshot does not retroactively destroy the handles of the deployment it
+// replaced (they just never resolve here). Removing the SnapshotFingerprint
+// comparison from gcExpiredSessions turns this red: the record is expired, so
+// only the fingerprint guard keeps it.
+func TestSessionGCKeepsSupersededSnapshotHandle(t *testing.T) {
+	root, _ := policyRoot(t)
+	m := newManager(t, managerOpts{pol: managedPol(root), projectID: "p", instanceID: "i", snapshotFingerprint: "fp"})
+	now := time.Now()
+	superseded := jobstore.SessionRecord{Contract: jobstore.SessionRecordContract, Handle: "ah" + strings.Repeat("44", 16),
+		ProjectID: "p", InstanceID: "i", SnapshotFingerprint: "fp-old", NativeID: "n4", FirstJobID: "j4",
+		CreatedAt: now.Add(-2 * time.Hour), ExpiresAt: now.Add(-time.Hour)}
+	writeSessionRecordT(t, m, superseded)
+
+	m.gcExpiredSessions()
+	if _, err := jobstore.ReadSessionRecord(m.cfg.StateDir, superseded.Handle); err != nil {
+		t.Fatalf("superseded-snapshot handle reaped by the new deployment: %v", err)
+	}
+}
+
 // TestAwaitConversationIDManagedOnly pins the agy_run output path: a
 // continuation reports its handle at once, a fresh run reports nothing until
 // its handle exists, and a handle-shaped id passes through untouched.

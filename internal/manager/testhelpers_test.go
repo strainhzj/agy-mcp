@@ -42,6 +42,7 @@ type managerOpts struct {
 	projectID           string
 	instanceID          string
 	snapshotFingerprint string
+	decision            config.DecisionConfig // zero value keeps routing off
 }
 
 // newManager builds a *Manager for tests, consolidating the suite's several
@@ -69,6 +70,7 @@ func newManager(t *testing.T, opts managerOpts) *Manager {
 		ProjectID:           opts.projectID,
 		InstanceID:          opts.instanceID,
 		SnapshotFingerprint: opts.snapshotFingerprint,
+		Decision:            opts.decision,
 	})
 	if opts.withCacheFile {
 		m.cacheFile = filepath.Join(t.TempDir(), "last_conversations.json")

@@ -170,7 +170,7 @@ type Status struct {
 	// Decision records how model-decision routing chose that model: the
 	// decision identity for audit, and Degraded, the reason the
 	// recommendation was not used, when the run fell back (see
-	// jobstore.DecisionRecord). Nil when the run never consulted the service.
+	// jobstore.DecisionRecord). nil when model-decision routing is off.
 	Decision *jobstore.DecisionRecord
 	// Partial marks a Result this build cannot vouch for as the complete final
 	// answer. It follows from where the text came from, not from State:

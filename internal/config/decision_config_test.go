@@ -142,3 +142,38 @@ func TestDecisionMissingTokenFileStillResolves(t *testing.T) {
 		t.Errorf("token file unexpectedly present: %v", err)
 	}
 }
+
+// The Resolve wiring is load-bearing: deleting the resolveDecisionConfig call
+// in Resolve must turn this red, or an upstream-default build could silently
+// drop routing support.
+func TestResolveWiresDecisionConfig(t *testing.T) {
+	t.Setenv(EnvModelDecision, DecisionModeSuggest)
+	t.Setenv(EnvDecisionEndpoint, "http://192.168.5.42:8340/mcp")
+	c, err := Resolve()
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if !c.Decision.Enabled() || c.Decision.Endpoint != "http://192.168.5.42:8340/mcp" {
+		t.Fatalf("Resolve carried %+v, want an enabled routing with the endpoint", c.Decision)
+	}
+}
+
+// The decision variables are control-plane configuration and must never ride
+// into a child process environment (SanitizeEnv strips the AGY_MCP_ prefix).
+func TestSanitizeEnvStripsDecisionVars(t *testing.T) {
+	out := SanitizeEnv([]string{
+		"PATH=/bin",
+		"HOME=/home/piagent",
+		EnvDecisionEndpoint + "=http://192.168.5.42:8340/mcp",
+		EnvDecisionTokenFile + "=/run/decision/token",
+		EnvModelDecision + "=suggest",
+	})
+	for _, kv := range out {
+		if strings.HasPrefix(kv, "AGY_MCP_") {
+			t.Errorf("control-plane variable leaked to child env: %s", kv)
+		}
+	}
+	if len(out) != 2 {
+		t.Errorf("sanitized env = %v, want only PATH and HOME", out)
+	}
+}

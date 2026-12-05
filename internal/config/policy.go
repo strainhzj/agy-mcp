@@ -128,7 +128,8 @@ const (
 	// EnvDecisionTask is the task value sent on every decide; it gates which
 	// catalog candidates are eligible.
 	EnvDecisionTask = "AGY_MCP_DECISION_TASK"
-	// EnvDecisionTimeout bounds each HTTP request of a decide exchange.
+	// EnvDecisionTimeout bounds a decide exchange: the whole catalog fetch
+	// plus decide under one context, and each HTTP request within it.
 	EnvDecisionTimeout = "AGY_MCP_DECISION_TIMEOUT"
 )
 
@@ -144,9 +145,9 @@ const (
 )
 
 // Defaults for the model decision settings. The policy id names the
-// agy-dedicated policy (model ids are agy model ids, so recommendations are
-// directly runnable); see plans/model-decision-routing-plan.md for why a
-// dedicated policy exists alongside subscription-first.
+// agy-dedicated policy: its catalog carries agy model ids, so a
+// recommendation is directly runnable as --model, while the separate
+// subscription-first policy keeps serving its own consumers untouched.
 const (
 	DefaultDecisionPolicyID = "agy-model-selection"
 	DefaultDecisionScenario = "model_selection"
@@ -340,6 +341,12 @@ func resolveDecisionConfig(c *Config) error {
 	u, err := url.Parse(d.Endpoint)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("%s %q: want an http(s) URL", EnvDecisionEndpoint, d.Endpoint)
+	}
+	if u.User != nil {
+		// Credentials in the endpoint would flow into error strings the
+		// caller-facing surfaces carry; the token file is the credential
+		// channel.
+		return fmt.Errorf("%s must not carry userinfo; use %s", EnvDecisionEndpoint, EnvDecisionTokenFile)
 	}
 	d.TokenFile = os.Getenv(EnvDecisionTokenFile)
 	d.PolicyID = os.Getenv(EnvDecisionPolicyID)

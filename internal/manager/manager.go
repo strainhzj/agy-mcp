@@ -91,14 +91,19 @@ type Manager struct {
 	probeGate chan struct{}
 
 	// decision is the model-selection routing state (see modeldecision.go):
-	// the client exists only when AGY_MCP_MODEL_DECISION enables routing, and
+	// the client exists only when AGY_MCP_MODEL_DECISION enables routing,
 	// decisionCatalog caches the policy's inspect_policy answer that feeds
-	// input building. decisionMu guards the catalog; now() provides the clock
-	// for its TTL so tests stay deterministic.
+	// input building, and catalogInflight lets concurrent callers share one
+	// fetch (the lock never spans the network). decisionMu guards the
+	// catalog fields; now() provides the clock for their TTL and backoff so
+	// tests stay deterministic.
 	decisionClient       *decision.Client
 	decisionMu           sync.Mutex
 	decisionCatalog      *decision.PolicyCatalog
 	decisionCatalogUntil time.Time
+	catalogInflight      *decisionCatalogFlight
+	catalogErr           error
+	catalogErrAt         time.Time
 }
 
 // New constructs a Manager.
@@ -176,7 +181,7 @@ type StartRequest struct {
 
 	// keyModel pins the caller-visible model (explicit value or the server
 	// default, reduced by modelID) for requestKey, snapshotted by
-	// normalizeRequest before applyModelDecision can replace req.Model: a
+	// normalizeRequest before model-decision routing can replace req.Model: a
 	// decision that picks another model must not change the run's identity,
 	// or an idempotency retry that re-decides under moved quota materials
 	// would be refused as a different normalized request (see requestKey and
@@ -185,9 +190,21 @@ type StartRequest struct {
 	// normalize (test literals), and requestKey falls back to Model there.
 	keyModel *string
 
+	// modelExplicit records whether the caller pinned a model. It reaches
+	// applyModelDecision so enforce mode can turn the caller's pick into the
+	// decision's first preference; suggest mode never sends one.
+	modelExplicit bool
+
+	// deferModelCheck marks that model-decision routing will pick the model
+	// after the idempotency claim (StartJob runs decideAndCheck then): the
+	// whitelist part of the run-options check is deferred to the resolved
+	// model, while the agent and timeout constraints are enforced in
+	// normalize as usual. false means req.Model is final and was fully
+	// checked in normalize.
+	deferModelCheck bool
+
 	// decision records the model-selection outcome for meta.json and status
-	// (nil when model-decision routing is off or never ran); see
-	// jobstore.DecisionRecord.
+	// (nil when model-decision routing is off); see jobstore.DecisionRecord.
 	decision *jobstore.DecisionRecord
 }
 
@@ -735,14 +752,21 @@ func (m *Manager) normalizeRequest(req StartRequest) (StartRequest, error) {
 	// routing below can replace req.Model (see StartRequest.keyModel).
 	km := req.Model
 	req.keyModel = &km
-	// Model-decision routing (AGY_MCP_MODEL_DECISION): consult the configured
-	// policy and pick the model under the configured failure semantics. Runs
-	// inside normalize so CheckRunOptions and everything downstream (args,
-	// quota, meta, status) sees the model that will actually run; a
-	// refuse-mode failure is a start refusal.
-	req, err := m.applyModelDecision(req, explicitModel)
-	if err != nil {
-		return StartRequest{}, err
+	req.modelExplicit = explicitModel
+	// Model-decision routing (AGY_MCP_MODEL_DECISION). Nothing network-facing
+	// happens here: the decide itself runs in StartJob after the idempotency
+	// claim (see decideAndCheck), so a replay never pays a decision call and
+	// a service outage in refuse mode never blocks the replay of an existing
+	// job. What normalize does record is the one no-network outcome — suggest
+	// with a caller-pinned model — and whether the model whitelist check is
+	// deferred to the decided model.
+	d := m.cfg.Decision
+	switch {
+	case !d.Enabled():
+	case d.Mode == config.DecisionModeSuggest && explicitModel:
+		req.decision = &jobstore.DecisionRecord{Mode: d.Mode, PolicyID: d.PolicyID, Degraded: decisionSkippedExplicit}
+	default:
+		req.deferModelCheck = true
 	}
 	if req.Timeout <= 0 {
 		req.Timeout = m.cfg.DefaultTimeout
@@ -750,8 +774,16 @@ func (m *Manager) normalizeRequest(req StartRequest) (StartRequest, error) {
 	// The run options check is deliberately after the defaults resolution:
 	// model here is what would actually run (the caller's value, or the server
 	// default reduced by modelID), timeout is what would actually run, so an
-	// omitted-but-defaulted timeout over the cap is refused here too.
-	if err := p.CheckRunOptions(req.Model, req.Agent, req.Timeout); err != nil {
+	// omitted-but-defaulted timeout over the cap is refused here too. When
+	// the decision will pick the model, the whitelist part is deferred to the
+	// resolved model (decideAndCheck); the agent and timeout constraints are
+	// still enforced here, so a locally invalid request never reaches the
+	// decision service.
+	if req.deferModelCheck {
+		if err := p.CheckRunConstraints(req.Agent, req.Timeout); err != nil {
+			return StartRequest{}, err
+		}
+	} else if err := p.CheckRunOptions(req.Model, req.Agent, req.Timeout); err != nil {
 		return StartRequest{}, err
 	}
 	// Resolve continue_latest to a concrete conversation id before computing the
@@ -864,6 +896,21 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 			releaseIdem()
 		}
 	}()
+
+	// Model-decision routing runs only now — for a genuinely new job, after
+	// the idempotency claim: a replay must not pay a decide call, and a
+	// decision outage (refuse mode) must never block the replay of an
+	// existing job. The model whitelist is enforced here on the final model
+	// (deferred from normalize; see StartRequest.deferModelCheck).
+	req, err = m.decideAndCheck(req)
+	if err != nil {
+		return Job{}, err
+	}
+	// The decided model changes the run's argv, so rebuild the args the job
+	// will actually carry; the pre-decision args above served only the
+	// idempotency comparison, whose key hashes the caller-visible model
+	// (requestKey) and whose legacy branch must compare pre-decision argv.
+	args = buildAgyArgsWithSkipPermissions(req, skipPermissions)
 
 	// After the replay check on purpose: a retry of a job that already exists must
 	// return it whatever its priority and the quota are now. A refusal creates

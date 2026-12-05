@@ -43,7 +43,7 @@ type Meta struct {
 	// Decision records how the run's model was chosen when model-decision
 	// routing is enabled (AGY_MCP_MODEL_DECISION): the decision identity for
 	// audit, and degraded, the reason the recommendation was not used, when
-	// the run fell back. Nil means the run never consulted the service.
+	// the run fell back. nil when model-decision routing is off.
 	Decision *DecisionRecord `json:"decision,omitempty"`
 }
 

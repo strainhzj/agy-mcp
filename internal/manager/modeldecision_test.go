@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,21 +18,21 @@ import (
 )
 
 // agyCatalog is the inspect_policy answer of the agy-dedicated policy the
-// deployment runs: candidates keyed by agy model ids (see
-// plans/model-decision-routing-plan.md for why the catalog must share agy's
-// model namespace).
+// deployment runs: candidates keyed by agy model ids, so a recommendation is
+// directly runnable as --model. (The catalog must share agy's model
+// namespace: agy takes only agy model ids, and the deployment's live catalog
+// carries effort-suffixed ids like gemini-4-hydrogen-xhigh.)
 var agyCatalog = map[string]any{
 	"policy_id": "agy-model-selection",
 	"version":   map[string]any{"revision": 1, "hash": "h1", "label": "v1(h1)"},
 	"candidates": []any{
 		map[string]any{"model_id": "gemini-4-neon-xhigh", "channel": "GEMINI_SUB", "status": "enabled", "tasks": []any{"plan", "review_code", "review_plan", "execute", "investigate"}, "base_score": 0.92},
-		map[string]any{"model_id": "gemini-4-hydrogen", "channel": "GEMINI_SUB", "status": "enabled", "tasks": []any{"plan", "review_code", "review_plan", "execute", "investigate"}, "base_score": 0.90},
+		map[string]any{"model_id": "gemini-4-hydrogen-xhigh", "channel": "GEMINI_SUB", "status": "enabled", "tasks": []any{"plan", "review_code", "review_plan", "execute", "investigate"}, "base_score": 0.90},
 	},
 	"capacity": 8, "channels": []any{"GEMINI_SUB"},
 }
 
-func catalogHandler(t *testing.T) mcp.ToolHandler {
-	t.Helper()
+func catalogHandler() mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return &mcp.CallToolResult{StructuredContent: agyCatalog}, nil
 	}
@@ -53,53 +54,99 @@ func decideAnswer(model, channel string, ranking []map[string]any) map[string]an
 	}
 }
 
+// decideCapture records decide/inspect calls. The handlers run on the MCP
+// server's own goroutines, so the counters are mutex-guarded for -race
+// cleanliness.
+type decideCapture struct {
+	mu       sync.Mutex
+	decides  int
+	inspects int
+	args     map[string]any
+}
+
+func (c *decideCapture) recordDecide(args map[string]any) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.decides++
+	c.args = args
+}
+
+func (c *decideCapture) recordInspect() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.inspects++
+}
+
+func (c *decideCapture) decideCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.decides
+}
+
+func (c *decideCapture) inspectCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.inspects
+}
+
+func (c *decideCapture) last() map[string]any {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.args
+}
+
 // newDecisionManager starts a fake decision-service (decide + inspect_policy)
-// and a manager whose routing points at it. It returns the manager, the last
-// decide arguments, and the service URL (pass it as endpoint "" to build the
-// manager against a dead endpoint).
-func newDecisionManager(t *testing.T, mode, onFailure, defaultModel string, allowed []string, decide mcp.ToolHandler) (*Manager, *map[string]any, string) {
+// and a manager whose routing points at it. It returns the manager, the
+// decide capture, and the service URL.
+func newDecisionManager(t *testing.T, mode, onFailure, defaultModel string, allowed []string, decide func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error)) (*Manager, *decideCapture, string) {
 	t.Helper()
 	srv := mcp.NewServer(&mcp.Implementation{Name: "fake-decision-service", Version: "0"}, nil)
 	objSchema := json.RawMessage(`{"type": "object"}`)
-	captured := map[string]any{}
+	cap := &decideCapture{}
 	if decide != nil {
 		srv.AddTool(&mcp.Tool{Name: "decide", InputSchema: objSchema}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			var m map[string]any
 			if len(req.Params.Arguments) > 0 && json.Unmarshal(req.Params.Arguments, &m) == nil {
-				captured = m
+				cap.recordDecide(m)
 			}
 			return decide(ctx, req)
 		})
 	}
-	srv.AddTool(&mcp.Tool{Name: "inspect_policy", InputSchema: objSchema}, catalogHandler(t))
+	srv.AddTool(&mcp.Tool{Name: "inspect_policy", InputSchema: objSchema}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		cap.recordInspect()
+		return catalogHandler()(ctx, req)
+	})
 	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server { return srv }, nil))
 	t.Cleanup(ts.Close)
-	endpoint := ts.URL
 	if onFailure == "" {
 		onFailure = config.DecisionOnFailureDegraded
 	}
-	m := New(config.Config{
-		StateDir:       t.TempDir(),
-		MaxConcurrency: 4,
-		DefaultModel:   defaultModel,
-		Policy:         policy.Policy{AllowedModels: allowed},
-		Decision: config.DecisionConfig{
+	m := newManager(t, managerOpts{
+		defaultModel: defaultModel,
+		pol:          policy.Policy{AllowedModels: allowed},
+		decision: config.DecisionConfig{
 			Mode:      mode,
 			OnFailure: onFailure,
-			Endpoint:  endpoint,
+			Endpoint:  ts.URL,
 			PolicyID:  "agy-model-selection",
 			Scenario:  "model_selection",
 			Task:      "execute",
 			Timeout:   2 * time.Second,
 		},
 	})
-	return m, &captured, endpoint
+	return m, cap, ts.URL
 }
 
 func deadEndpoint() string {
 	ts := httptest.NewServer(http.NotFoundHandler())
 	ts.Close()
 	return ts.URL
+}
+
+func decidedManager(t *testing.T, mode, onFailure, defaultModel string, allowed []string, decide func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error)) (*Manager, *decideCapture) {
+	t.Helper()
+	m, cap, _ := newDecisionManager(t, mode, onFailure, defaultModel, allowed, decide)
+	return m, cap
 }
 
 // seedQuota injects a gemini-family quota snapshot so decide inputs carry
@@ -124,17 +171,49 @@ func seedQuota(m *Manager, remaining float64, exhausted bool) {
 	}
 }
 
-// T1 (red line: the applyModelDecision call in normalizeRequest): suggest
-// mode decides an omitted model, records the audit trail, and pins keyModel
-// to the caller-visible model that preceded the decision.
-func TestNormalizeSuggestDecidesOmittedModel(t *testing.T) {
-	m, _, _ := newDecisionManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "gemini-4-hydrogen", nil,
+// normalizeDecide runs normalize plus the post-claim decide hook, the pair
+// StartJob executes for a genuinely new job. (Red line for the decide wiring:
+// StartJob calls decideAndCheck; removing that call turns the decide
+// assertions here into failures only if the test went through StartJob, which
+// modeldecision_startjob_posix_test.go covers on the spawn platforms.)
+func normalizeDecide(t *testing.T, m *Manager, req StartRequest) StartRequest {
+	t.Helper()
+	normed, err := m.normalizeRequest(req)
+	if err != nil {
+		t.Fatalf("normalizeRequest: %v", err)
+	}
+	if !normed.deferModelCheck {
+		t.Fatalf("deferModelCheck = false, want the decision deferred past the idempotency claim")
+	}
+	decided, err := m.decideAndCheck(normed)
+	if err != nil {
+		t.Fatalf("decideAndCheck: %v", err)
+	}
+	return decided
+}
+
+// T1 (red line: the decideAndCheck call in StartJob, and applyModelDecision's
+// decide call inside it): suggest mode decides an omitted model, records the
+// audit trail, and pins keyModel to the caller-visible model that preceded
+// the decision. normalize itself must not decide.
+func TestApplyModelDecisionSuggestDecidesOmittedModel(t *testing.T) {
+	m, cap := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "gemini-4-hydrogen-xhigh", nil,
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return &mcp.CallToolResult{StructuredContent: decideAnswer("gemini-4-neon-xhigh", "GEMINI_SUB", nil)}, nil
 		})
-	req, err := m.normalizeRequest(StartRequest{Prompt: "review", Cwd: t.TempDir()})
+	normed, err := m.normalizeRequest(StartRequest{Prompt: "review", Cwd: t.TempDir()})
 	if err != nil {
 		t.Fatalf("normalizeRequest: %v", err)
+	}
+	if normed.Model != "gemini-4-hydrogen-xhigh" {
+		t.Fatalf("normalize Model = %q, want the pre-decision default", normed.Model)
+	}
+	if normed.decision != nil || !normed.deferModelCheck {
+		t.Fatalf("normalize decided (record %+v, defer %v), want deferral only", normed.decision, normed.deferModelCheck)
+	}
+	req, err := m.decideAndCheck(normed)
+	if err != nil {
+		t.Fatalf("decideAndCheck: %v", err)
 	}
 	if req.Model != "gemini-4-neon-xhigh" {
 		t.Fatalf("Model = %q, want the decided model", req.Model)
@@ -145,18 +224,21 @@ func TestNormalizeSuggestDecidesOmittedModel(t *testing.T) {
 	if req.decision.Degraded != "" {
 		t.Fatalf("Degraded = %q on a used decision", req.decision.Degraded)
 	}
-	// keyModel keeps the pre-decision caller-visible model (the DefaultModel
-	// fallback), so an idempotency retry re-keys identically even if the
-	// service now recommends the other catalog entry.
-	if req.keyModel == nil || *req.keyModel != "gemini-4-hydrogen" {
+	// keyModel keeps the pre-decision caller-visible model, so an idempotency
+	// retry re-keys identically even if the service now recommends the other
+	// catalog entry.
+	if req.keyModel == nil || *req.keyModel != "gemini-4-hydrogen-xhigh" {
 		t.Fatalf("keyModel = %v, want the pre-decision default", req.keyModel)
+	}
+	if cap.decideCount() != 1 {
+		t.Fatalf("decide called %d times", cap.decideCount())
 	}
 }
 
 // T2: suggest mode keeps a caller-pinned model and records why nothing was
-// consulted.
+// consulted; the decide service is never called.
 func TestNormalizeSuggestKeepsExplicitModel(t *testing.T) {
-	m, _, _ := newDecisionManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", nil,
+	m, cap := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", nil,
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			t.Error("decide must not be called for a caller-pinned model in suggest mode")
 			return &mcp.CallToolResult{StructuredContent: decideAnswer("gemini-4-neon-xhigh", "GEMINI_SUB", nil)}, nil
@@ -171,25 +253,30 @@ func TestNormalizeSuggestKeepsExplicitModel(t *testing.T) {
 	if req.decision == nil || req.decision.Degraded != decisionSkippedExplicit {
 		t.Fatalf("decision record = %+v, want the skipped-explicit reason", req.decision)
 	}
+	if req.deferModelCheck {
+		t.Fatal("deferModelCheck set for a suggest run with a pinned model")
+	}
+	if cap.decideCount() != 0 {
+		t.Fatalf("decide called %d times", cap.decideCount())
+	}
 }
 
-// T9: enforce mode runs the decision even for a caller-pinned model.
-func TestNormalizeEnforceOverridesExplicitModel(t *testing.T) {
-	m, captured, _ := newDecisionManager(t, config.DecisionModeEnforce, config.DecisionOnFailureDegraded, "", nil,
+// T9: enforce mode runs the decision even for a caller-pinned model, and the
+// caller's model rides as the decision's first preference. The operator's
+// DefaultModel must not bias an omitted-model decide (audit F-12).
+func TestApplyModelDecisionEnforceOverridesExplicitModel(t *testing.T) {
+	m, cap := decidedManager(t, config.DecisionModeEnforce, config.DecisionOnFailureDegraded, "", nil,
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return &mcp.CallToolResult{StructuredContent: decideAnswer("gemini-4-neon-xhigh", "GEMINI_SUB", nil)}, nil
 		})
-	req, err := m.normalizeRequest(StartRequest{Prompt: "review", Cwd: t.TempDir(), Model: "gemini-3.1-pro-high"})
-	if err != nil {
-		t.Fatalf("normalizeRequest: %v", err)
-	}
+	req := normalizeDecide(t, m, StartRequest{Prompt: "review", Cwd: t.TempDir(), Model: "gemini-3.1-pro-high"})
 	if req.Model != "gemini-4-neon-xhigh" {
 		t.Fatalf("Model = %q, want the decided model", req.Model)
 	}
 	if req.keyModel == nil || *req.keyModel != "gemini-3.1-pro-high" {
 		t.Fatalf("keyModel = %v, want the caller's model (identity unchanged by the decision)", req.keyModel)
 	}
-	in := (*captured)["input"].(map[string]any)
+	in := cap.last()["input"].(map[string]any)
 	prefs := in["preferences"].(map[string]any)
 	order := prefs["model_order"].([]any)
 	if len(order) != 1 || order[0] != "gemini-3.1-pro-high" {
@@ -197,40 +284,51 @@ func TestNormalizeEnforceOverridesExplicitModel(t *testing.T) {
 	}
 }
 
+// An omitted model in suggest mode carries no preference at all: the
+// operator's DefaultModel is the degraded fallback, not a hint to the policy.
+func TestApplyModelDecisionSuggestOmittedSendsNoPreference(t *testing.T) {
+	m, cap := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "gemini-4-hydrogen-xhigh", nil,
+		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{StructuredContent: decideAnswer("gemini-4-neon-xhigh", "GEMINI_SUB", nil)}, nil
+		})
+	req := normalizeDecide(t, m, StartRequest{Prompt: "review", Cwd: t.TempDir()})
+	if req.Model != "gemini-4-neon-xhigh" {
+		t.Fatalf("Model = %q", req.Model)
+	}
+	in := cap.last()["input"].(map[string]any)
+	if _, has := in["preferences"]; has {
+		t.Fatalf("preferences = %v, want none for an omitted model", in["preferences"])
+	}
+}
+
 // T4a: the whitelist overrides the recommendation with the first ranked model
 // it admits, preserving the unfiltered pick in the record.
-func TestNormalizeWhitelistOverridesRecommendation(t *testing.T) {
-	m, _, _ := newDecisionManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", []string{"gemini-4-hydrogen"},
+func TestApplyModelDecisionWhitelistOverridesRecommendation(t *testing.T) {
+	m, _ := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", []string{"gemini-4-hydrogen-xhigh"},
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return &mcp.CallToolResult{StructuredContent: decideAnswer("glm5.3", "GLM_SUB", []map[string]any{
 				{"model_id": "glm5.3", "channel": "GLM_SUB", "score": 0.9},
-				{"model_id": "gemini-4-hydrogen", "channel": "GEMINI_SUB", "score": 0.8},
+				{"model_id": "gemini-4-hydrogen-xhigh", "channel": "GEMINI_SUB", "score": 0.8},
 			})}, nil
 		})
-	req, err := m.normalizeRequest(StartRequest{Prompt: "review", Cwd: t.TempDir()})
-	if err != nil {
-		t.Fatalf("normalizeRequest: %v", err)
-	}
-	if req.Model != "gemini-4-hydrogen" {
+	req := normalizeDecide(t, m, StartRequest{Prompt: "review", Cwd: t.TempDir()})
+	if req.Model != "gemini-4-hydrogen-xhigh" {
 		t.Fatalf("Model = %q, want the whitelisted rank", req.Model)
 	}
-	if req.decision.Recommended != "glm5.3" || req.decision.Model != "gemini-4-hydrogen" {
+	if req.decision.Recommended != "glm5.3" || req.decision.Model != "gemini-4-hydrogen-xhigh" {
 		t.Fatalf("decision record = %+v, want recommended vs selected preserved", req.decision)
 	}
 }
 
 // T4b: nothing ranked inside the whitelist degrades to the pre-decision
-// model (the DefaultModel fallback here) with the reason recorded.
-func TestNormalizeNoWhitelistedRecommendationDegrades(t *testing.T) {
-	m, _, _ := newDecisionManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "gemini-4-hydrogen", []string{"gemini-4-neon-xhigh", "gemini-4-hydrogen"},
+// model with the reason recorded.
+func TestApplyModelDecisionNoWhitelistedRecommendationDegrades(t *testing.T) {
+	m, _ := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "gemini-4-hydrogen-xhigh", []string{"gemini-4-neon-xhigh", "gemini-4-hydrogen-xhigh"},
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return &mcp.CallToolResult{StructuredContent: decideAnswer("glm5.3", "GLM_SUB", nil)}, nil
 		})
-	req, err := m.normalizeRequest(StartRequest{Prompt: "review", Cwd: t.TempDir()})
-	if err != nil {
-		t.Fatalf("normalizeRequest: %v", err)
-	}
-	if req.Model != "gemini-4-hydrogen" {
+	req := normalizeDecide(t, m, StartRequest{Prompt: "review", Cwd: t.TempDir()})
+	if req.Model != "gemini-4-hydrogen-xhigh" {
 		t.Fatalf("Model = %q, want the pre-decision default", req.Model)
 	}
 	if req.decision == nil || !strings.Contains(req.decision.Degraded, "whitelist") {
@@ -238,55 +336,89 @@ func TestNormalizeNoWhitelistedRecommendationDegrades(t *testing.T) {
 	}
 }
 
-// T5a: an unreachable service degrades to the pre-decision model.
-func TestNormalizeUnreachableServiceDegrades(t *testing.T) {
-	m := New(config.Config{
-		StateDir: t.TempDir(), MaxConcurrency: 4, DefaultModel: "gemini-4-hydrogen",
-		Decision: config.DecisionConfig{
+// T4c: the whitelist admits nothing the policy offers, so no decide is sent;
+// the failure semantics apply directly. (Refuse mode pins the path: under
+// degraded semantics the combo is unreachable — a fallback model inside the
+// whitelist would itself be a whitelisted catalog candidate when it comes
+// from the catalog.)
+func TestApplyModelDecisionNoAdmissibleCandidateSkipsDecide(t *testing.T) {
+	m, cap := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureRefuse, "", []string{"claude-opus-5-5-high"},
+		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			t.Error("decide must not run when the whitelist admits no catalog candidate")
+			return &mcp.CallToolResult{StructuredContent: decideAnswer("glm5.3", "GLM_SUB", nil)}, nil
+		})
+	normed, err := m.normalizeRequest(StartRequest{Prompt: "review", Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatalf("normalizeRequest: %v", err)
+	}
+	_, decideErr := m.decideAndCheck(normed)
+	if decideErr == nil {
+		t.Fatal("decideAndCheck succeeded, want the no-admissible refusal")
+	}
+	if !strings.Contains(decideErr.Error(), "no whitelisted candidate") {
+		t.Fatalf("refusal = %v, want the no-admissible reason", decideErr)
+	}
+	if cap.decideCount() != 0 {
+		t.Fatalf("decide called %d times", cap.decideCount())
+	}
+}
+
+// T5a: an unreachable service degrades to the pre-decision model, with a
+// sanitized reason (no endpoint URL, no transport detail).
+func TestApplyModelDecisionUnreachableServiceDegrades(t *testing.T) {
+	m := newManager(t, managerOpts{
+		defaultModel: "gemini-4-hydrogen-xhigh",
+		decision: config.DecisionConfig{
 			Mode: config.DecisionModeSuggest, OnFailure: config.DecisionOnFailureDegraded,
 			Endpoint: deadEndpoint(), PolicyID: "agy-model-selection",
 			Scenario: "model_selection", Task: "execute", Timeout: time.Second,
 		},
 	})
-	req, err := m.normalizeRequest(StartRequest{Prompt: "review", Cwd: t.TempDir()})
-	if err != nil {
-		t.Fatalf("normalizeRequest: %v", err)
-	}
-	if req.Model != "gemini-4-hydrogen" {
+	req := normalizeDecide(t, m, StartRequest{Prompt: "review", Cwd: t.TempDir()})
+	if req.Model != "gemini-4-hydrogen-xhigh" {
 		t.Fatalf("Model = %q, want the DefaultModel fallback", req.Model)
 	}
-	if req.decision == nil || !strings.Contains(req.decision.Degraded, "decide failed") {
-		t.Fatalf("decision record = %+v, want the transport failure reason", req.decision)
+	if req.decision == nil || req.decision.Degraded == "" || strings.Contains(req.decision.Degraded, "http") {
+		t.Fatalf("decision record = %+v, want a sanitized degrade reason", req.decision)
 	}
 }
 
-// T5b: the same failure under refuse semantics fails the start.
-func TestNormalizeUnreachableServiceRefuses(t *testing.T) {
-	m := New(config.Config{
-		StateDir: t.TempDir(), MaxConcurrency: 4,
-		Decision: config.DecisionConfig{
+// T5b: the same failure under refuse semantics fails the start, and the
+// refusal error is sanitized too (no endpoint URL).
+func TestApplyModelDecisionUnreachableServiceRefuses(t *testing.T) {
+	m := newManager(t, managerOpts{
+		stateDir: t.TempDir(), maxConcurrency: 4,
+		decision: config.DecisionConfig{
 			Mode: config.DecisionModeSuggest, OnFailure: config.DecisionOnFailureRefuse,
 			Endpoint: deadEndpoint(), PolicyID: "agy-model-selection",
 			Scenario: "model_selection", Task: "execute", Timeout: time.Second,
 		},
 	})
-	if _, err := m.normalizeRequest(StartRequest{Prompt: "review", Cwd: t.TempDir()}); err == nil {
-		t.Fatal("normalizeRequest succeeded, want a refusal")
+	normed, err := m.normalizeRequest(StartRequest{Prompt: "review", Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatalf("normalizeRequest: %v", err)
+	}
+	if _, err = m.decideAndCheck(normed); err == nil {
+		t.Fatal("decideAndCheck succeeded, want a refusal")
+	}
+	if strings.Contains(err.Error(), "http") {
+		t.Fatalf("refusal leaked an endpoint URL: %v", err)
 	}
 }
 
 // T6: the decide input carries the task, the whitelist-projected restriction
 // and fresh quota materials for the candidates the quota probe can vouch for.
-func TestNormalizeDecideInputMapping(t *testing.T) {
-	m, captured, _ := newDecisionManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", []string{"gemini-4-neon-xhigh", "gemini-4-hydrogen"},
+func TestApplyModelDecisionDecideInputMapping(t *testing.T) {
+	m, cap := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", []string{"gemini-4-neon-xhigh", "gemini-4-hydrogen-xhigh"},
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return &mcp.CallToolResult{StructuredContent: decideAnswer("gemini-4-neon-xhigh", "GEMINI_SUB", nil)}, nil
 		})
 	seedQuota(m, 0.12, false)
-	if _, err := m.normalizeRequest(StartRequest{Prompt: "review", Cwd: t.TempDir()}); err != nil {
-		t.Fatalf("normalizeRequest: %v", err)
+	req := normalizeDecide(t, m, StartRequest{Prompt: "review", Cwd: t.TempDir()})
+	if req.Model != "gemini-4-neon-xhigh" {
+		t.Fatalf("Model = %q", req.Model)
 	}
-	in := (*captured)["input"].(map[string]any)
+	in := cap.last()["input"].(map[string]any)
 	if in["task"] != "execute" {
 		t.Errorf("task = %v", in["task"])
 	}
@@ -309,23 +441,29 @@ func TestNormalizeDecideInputMapping(t *testing.T) {
 	}
 }
 
-// T6b: an exhausted group reads as exhausted, not available.
-func TestNormalizeDecideInputQuotaExhausted(t *testing.T) {
-	m, captured, _ := newDecisionManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", nil,
+// T6b: an exhausted group reads as exhausted and keeps the zero remaining
+// serialized (audit F-08: omitempty dropped the exhausted signal).
+func TestApplyModelDecisionDecideInputQuotaExhausted(t *testing.T) {
+	m, cap := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", nil,
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return &mcp.CallToolResult{StructuredContent: decideAnswer("gemini-4-neon-xhigh", "GEMINI_SUB", nil)}, nil
 		})
 	seedQuota(m, 0, true)
-	if _, err := m.normalizeRequest(StartRequest{Prompt: "review", Cwd: t.TempDir()}); err != nil {
-		t.Fatalf("normalizeRequest: %v", err)
+	req := normalizeDecide(t, m, StartRequest{Prompt: "review", Cwd: t.TempDir()})
+	if req.Model != "gemini-4-neon-xhigh" {
+		t.Fatalf("Model = %q", req.Model)
 	}
-	in := (*captured)["input"].(map[string]any)
+	in := cap.last()["input"].(map[string]any)
 	obs := in["quota_observations"].([]any)
 	if len(obs) == 0 {
 		t.Fatal("no quota observations")
 	}
-	if obs[0].(map[string]any)["status"] != "exhausted" {
-		t.Errorf("status = %v, want exhausted", obs[0])
+	o := obs[0].(map[string]any)
+	if o["status"] != "exhausted" {
+		t.Fatalf("status = %v, want exhausted", o["status"])
+	}
+	if rem, has := o["remaining"]; !has || rem != 0.0 {
+		t.Fatalf("remaining = %v (present %v), want the exhausted zero serialized", rem, has)
 	}
 }
 
@@ -333,14 +471,13 @@ func TestNormalizeDecideInputQuotaExhausted(t *testing.T) {
 // two requests that differ only in the decided model share one identity.
 func TestRequestKeyIgnoresDecidedModel(t *testing.T) {
 	a := StartRequest{Prompt: "review", Cwd: "/repo", Model: "gemini-4-neon-xhigh", Timeout: time.Minute}
-	b := StartRequest{Prompt: "review", Cwd: "/repo", Model: "gemini-4-hydrogen", Timeout: time.Minute}
-	km := "gemini-4-hydrogen" // the caller-visible model both runs normalized to
+	b := StartRequest{Prompt: "review", Cwd: "/repo", Model: "gemini-4-hydrogen-xhigh", Timeout: time.Minute}
+	km := "gemini-4-hydrogen-xhigh" // the caller-visible model both runs normalized to
 	a.keyModel, b.keyModel = &km, &km
 	if requestKey(a) != requestKey(b) {
 		t.Fatal("a re-decided model changed the request key; a retry with the same idempotency_key would be refused")
 	}
-	// And the identity stays the pre-decision model, not the decision output.
-	if a.modelForKey() != "gemini-4-hydrogen" {
+	if a.modelForKey() != "gemini-4-hydrogen-xhigh" {
 		t.Fatalf("modelForKey = %q", a.modelForKey())
 	}
 }
@@ -359,35 +496,48 @@ func TestRequestKeyNilKeyModelFallsBack(t *testing.T) {
 	}
 }
 
-// T8: the decision round-trips meta -> Status -> wire unchanged.
-func TestStatusCarriesDecision(t *testing.T) {
+// T7 (audit F-07: the previous version of this test was a tautology): the
+// decision audit must survive the real store-to-Status path. Red line:
+// removing the Decision fill in Status turns this red.
+func TestStatusCarriesDecisionFromStore(t *testing.T) {
+	m := newManager(t, managerOpts{stateDir: t.TempDir(), maxConcurrency: 4})
 	rec := &jobstore.DecisionRecord{
 		Mode: "suggest", DecisionID: "d_x", PolicyID: "agy-model-selection",
 		PolicyHash: "h1", PolicyLabel: "v1(h1)",
 		Model: "gemini-4-neon-xhigh", Channel: "GEMINI_SUB",
 		Recommended: "glm5.3", Degraded: "no ranked model within this server's model whitelist",
 	}
-	meta := jobstore.Meta{ID: "j1", Decision: rec}
-	st := Status{Decision: meta.Decision}
-	if st.Decision != rec || st.Decision.DecisionID != "d_x" || st.Decision.Recommended != "glm5.3" {
-		t.Fatalf("status decision = %+v", st.Decision)
+	meta := jobstore.Meta{ID: "j-dec-status", Prompt: "p", StartedAt: m.now(), PID: 123456, Decision: rec}
+	if _, err := m.store.Create(meta); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	st, err := m.Status("j-dec-status")
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if st.Decision == nil {
+		t.Fatal("Status dropped the decision record")
+	}
+	if st.Decision.DecisionID != "d_x" || st.Decision.Recommended != "glm5.3" || st.Decision.Degraded == "" {
+		t.Fatalf("Status decision = %+v", st.Decision)
 	}
 }
 
 // T9 (doctor): off names the knobs and passes; enabled+reachable passes with
-// the policy identity; enabled+unreachable fails.
+// the policy identity; enabled+unreachable fails; a zero-valued DecisionConfig
+// reads as off, not as an empty mode name.
 func TestDoctorDecisionCheck(t *testing.T) {
-	off := New(config.Config{StateDir: t.TempDir(), MaxConcurrency: 4})
-	if got := off.checkDecision(context.Background()); got.Status != CheckPass || !strings.Contains(got.Detail, "off") {
-		t.Fatalf("off check = %+v, want a passing disabled line", got)
+	off := newManager(t, managerOpts{stateDir: t.TempDir(), maxConcurrency: 4})
+	if got := off.checkDecision(context.Background()); got.Status != CheckPass || !strings.Contains(got.Detail, "off") || strings.Contains(got.Detail, "=;") {
+		t.Fatalf("off check = %+v, want a passing disabled line without an empty mode", got)
 	}
 	m, _, _ := newDecisionManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", nil, nil)
 	if got := m.checkDecision(context.Background()); got.Status != CheckPass || !strings.Contains(got.Detail, "v1(h1)") {
 		t.Fatalf("enabled check = %+v, want a pass naming the policy label", got)
 	}
-	dead := New(config.Config{
-		StateDir: t.TempDir(), MaxConcurrency: 4,
-		Decision: config.DecisionConfig{
+	dead := newManager(t, managerOpts{
+		stateDir: t.TempDir(), maxConcurrency: 4,
+		decision: config.DecisionConfig{
 			Mode: config.DecisionModeSuggest, OnFailure: config.DecisionOnFailureRefuse,
 			Endpoint: deadEndpoint(), PolicyID: "agy-model-selection",
 			Scenario: "model_selection", Task: "execute", Timeout: time.Second,
@@ -395,5 +545,38 @@ func TestDoctorDecisionCheck(t *testing.T) {
 	})
 	if got := dead.checkDecision(context.Background()); got.Status != CheckFail {
 		t.Fatalf("unreachable check = %+v, want FAIL", got)
+	}
+}
+
+// The catalog caches: two decides within the TTL share one inspect_policy
+// fetch; past the TTL the next decide re-fetches. (Red line: removing the
+// cache check in policyCatalog turns the second assertion red.)
+func TestPolicyCatalogCachedWithinTTL(t *testing.T) {
+	m, cap := decidedManager(t, config.DecisionModeSuggest, config.DecisionOnFailureDegraded, "", nil,
+		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{StructuredContent: decideAnswer("gemini-4-neon-xhigh", "GEMINI_SUB", nil)}, nil
+		})
+	decided := func() {
+		t.Helper()
+		normed, err := m.normalizeRequest(StartRequest{Prompt: "review", Cwd: t.TempDir()})
+		if err != nil {
+			t.Fatalf("normalizeRequest: %v", err)
+		}
+		if _, err = m.decideAndCheck(normed); err != nil {
+			t.Fatalf("decideAndCheck: %v", err)
+		}
+	}
+	decided()
+	decided()
+	if cap.decideCount() != 2 || cap.inspectCount() != 1 {
+		t.Fatalf("decides=%d inspects=%d, want 2 decides on 1 catalog fetch", cap.decideCount(), cap.inspectCount())
+	}
+	// Advance the clock past the TTL: the next decide must re-fetch.
+	m.decisionMu.Lock()
+	m.decisionCatalogUntil = m.now().Add(-time.Nanosecond)
+	m.decisionMu.Unlock()
+	decided()
+	if cap.inspectCount() != 2 {
+		t.Fatalf("inspects after TTL = %d, want a re-fetch", cap.inspectCount())
 	}
 }

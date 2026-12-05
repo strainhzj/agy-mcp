@@ -313,14 +313,28 @@ func nearestExistingDir(dir string) (string, error) {
 func (m *Manager) checkDecision(ctx context.Context) CheckResult {
 	d := m.cfg.Decision
 	if !d.Enabled() {
-		return CheckResult{checkDecisionName, CheckPass, fmt.Sprintf("off (%s=%s); runs use the caller's model or %s directly", config.EnvModelDecision, d.Mode, config.EnvDefaultModel)}
+		mode := d.Mode
+		if mode == "" {
+			mode = config.DecisionModeOff
+		}
+		return CheckResult{checkDecisionName, CheckPass, fmt.Sprintf("off (%s=%s); runs use the caller's model or %s directly", config.EnvModelDecision, mode, config.EnvDefaultModel)}
 	}
 	if m.decisionClient == nil {
 		return CheckResult{checkDecisionName, CheckFail, "enabled but no client was built"}
 	}
-	cat, err := m.decisionClient.InspectPolicy(ctx)
+	timeout := d.Timeout
+	if timeout <= 0 {
+		timeout = config.DefaultDecisionTimeout
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cat, err := m.decisionClient.InspectPolicy(probeCtx)
 	if err != nil {
-		return CheckResult{checkDecisionName, CheckFail, fmt.Sprintf("policy %s unreachable: %v (starts will %s)", d.PolicyID, err, map[bool]string{true: "be refused", false: "degrade"}[d.RefuseOnFailure()])}
+		detail := "starts degrade"
+		if d.RefuseOnFailure() {
+			detail = "starts are refused"
+		}
+		return CheckResult{checkDecisionName, CheckFail, fmt.Sprintf("policy %s unreachable: %v (%s)", d.PolicyID, err, detail)}
 	}
 	return CheckResult{checkDecisionName, CheckPass, fmt.Sprintf("mode %s, failure %s, task %s; policy %s %s (%d candidate(s))", d.Mode, d.OnFailure, d.Task, cat.PolicyID, cat.Label, len(cat.Candidates))}
 }

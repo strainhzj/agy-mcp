@@ -722,12 +722,31 @@ func (p Policy) CheckJSONSchema(raw string) (string, error) {
 // means neither the caller nor the server configuration named one, and a
 // zero timeout is impossible.
 func (p Policy) CheckRunOptions(model, agent string, timeout time.Duration) error {
+	if err := p.CheckModelAllowed(model); err != nil {
+		return err
+	}
+	return p.CheckRunConstraints(agent, timeout)
+}
+
+// CheckModelAllowed enforces the model whitelist. It is split out of
+// CheckRunOptions because model-decision routing validates the model only
+// after the decision picked it (the pre-decision value may be empty by
+// design), while agent and timeout are decided before the decision runs.
+func (p Policy) CheckModelAllowed(model string) error {
 	if len(p.AllowedModels) > 0 && !slices.Contains(p.AllowedModels, model) {
 		if model == "" {
 			return fmt.Errorf("no model was resolved for this run and this server only allows %s; pass a model from the whitelist", strings.Join(p.AllowedModels, ", "))
 		}
 		return fmt.Errorf("model %q is not allowed by this server; pass a model from the whitelist", model)
 	}
+	return nil
+}
+
+// CheckRunConstraints enforces the decision-independent parts of the run
+// options: agent selection and the timeout budget. The model part lives in
+// CheckModelAllowed so model-decision routing can defer it to the resolved
+// model (see CheckRunOptions).
+func (p Policy) CheckRunConstraints(agent string, timeout time.Duration) error {
 	if agent != "" {
 		if p.DisableAgentSelection {
 			return fmt.Errorf("agent selection is disabled on this server; omit agent")

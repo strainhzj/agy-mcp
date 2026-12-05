@@ -145,6 +145,9 @@ func clearPolicyEnv(t *testing.T) {
 		EnvHTTPRatePerSec, EnvStateBudget, EnvSessionTTL,
 		EnvProjectManifest, EnvHTTPAllowedHosts, EnvDisableMode, EnvFixedMode,
 		EnvSyncWaitCap, "AGY_MCP_SNAPSHOT_FINGERPRINT",
+		EnvModelDecision, EnvModelDecisionOnFailure, EnvDecisionEndpoint,
+		EnvDecisionTokenFile, EnvDecisionPolicyID, EnvDecisionScenario,
+		EnvDecisionTask, EnvDecisionTimeout,
 	} {
 		old, had := os.LookupEnv(name)
 		// Best-effort env surgery in a test: a failure here is a broken test

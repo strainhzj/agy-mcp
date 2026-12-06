@@ -40,7 +40,7 @@ func registerWait(s *mcp.Server, mgr *manager.Manager) {
 		// "status read failed" path already fails a typo'd id fast. The pre-check only
 		// duplicated a potentially large out-file read on every wait against a
 		// terminal job.
-		out, err := awaitJob(ctx, req, mgr, in.JobID, time.Now().Add(wait))
+		out, err := awaitJob(ctx, req, mgr, in.JobID, time.Now().Add(wait), callerScope(req))
 		if err != nil {
 			return nil, runSyncOutput{}, err
 		}

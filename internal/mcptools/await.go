@@ -37,8 +37,9 @@ func parseWait(mgr *manager.Manager, s string) (time.Duration, error) {
 // progress token. It is the wait phase shared by agy_run_sync and agy_wait,
 // so their semantics cannot drift. On a wait-cap overrun the returned output
 // carries the standard still-running note, which names agy_wait before
-// agy_status. A terminal outcome is recorded as collected (see markCollected).
-func awaitJob(ctx context.Context, req *mcp.CallToolRequest, mgr *manager.Manager, jobID string, deadline time.Time) (runSyncOutput, error) {
+// agy_status. A terminal outcome is recorded as collected for the owner (see
+// markCollected); a cross-caller projection never records one.
+func awaitJob(ctx context.Context, req *mcp.CallToolRequest, mgr *manager.Manager, jobID string, deadline time.Time, scope manager.CallerScope) (runSyncOutput, error) {
 	token := req.Params.GetProgressToken()
 	// Notify once per elapsed second, not per poll tick: the message has
 	// whole-second granularity, so finer cadence is pure stream noise.
@@ -66,7 +67,7 @@ func awaitJob(ctx context.Context, req *mcp.CallToolRequest, mgr *manager.Manage
 		})
 		ncancel()
 	}
-	st, terminal, err := mgr.WaitTerminal(ctx, jobID, deadline, onTick)
+	st, terminal, err := mgr.WaitTerminalForCaller(scope, ctx, jobID, deadline, onTick)
 	if err != nil {
 		// Classify by error identity, not context state: ctx can already be
 		// Done() in the same poll tick as an unrelated Status() read failure,
@@ -84,7 +85,7 @@ func awaitJob(ctx context.Context, req *mcp.CallToolRequest, mgr *manager.Manage
 	out := runSyncOutput{JobID: jobID, statusOutput: toStatusOutput(st)}
 	out.Quota = quotaFor(mgr)
 	if terminal {
-		markCollected(mgr, jobID)
+		mgr.MarkCollectedForCaller(scope, jobID)
 	} else {
 		// Name agy_wait first: one blocking call is cheaper than an agy_status poll
 		// loop, and the note is the instruction a caller actually acts on at overrun
@@ -98,13 +99,18 @@ func awaitJob(ctx context.Context, req *mcp.CallToolRequest, mgr *manager.Manage
 	return out, nil
 }
 
-// markCollected records that this tool is returning the job's terminal
-// outcome, so hook-wait can skip a wake that would
-// repeat it (issue #194). Every tool that returns a job's terminal outcome
-// calls it after the outcome is in hand; a caller that saw only a running job
-// must not, since the marker suppresses the wake that job still owes.
-// The write is best effort: a failed write leaves the marker absent, which costs
-// one redundant wake and never a lost one.
-func markCollected(mgr *manager.Manager, jobID string) {
-	_ = mgr.MarkCollected(jobID)
+// callerScope resolves the caller scope for this request: the identity plus
+// its read_all flag (design section 4.5), both filled by the auth
+// middleware's TokenInfo. A nil TokenInfo (stdio, or no ACL table) is the v1
+// unscoped shape.
+func callerScope(req *mcp.CallToolRequest) manager.CallerScope {
+	if req == nil || req.Extra == nil || req.Extra.TokenInfo == nil {
+		return manager.CallerScope{}
+	}
+	ti := req.Extra.TokenInfo
+	scope := manager.CallerScope{Caller: ti.UserID}
+	if v, ok := ti.Extra["agy_read_all"].(bool); ok && v {
+		scope.ReadAll = true
+	}
+	return scope
 }

@@ -267,6 +267,52 @@ func (m *Manager) Status(id string) (Status, error) {
 	return st, nil
 }
 
+// CallerScope carries the per-request caller identity and its cross-caller
+// read grant (design section 4.5). The zero scope is the v1 single-tenant
+// shape: no ACL, no scoping, upstream behavior everywhere.
+type CallerScope struct {
+	Caller  string
+	ReadAll bool
+}
+
+// StatusForCaller is the caller-scoped Status read. An empty caller is the
+// v1 shape and passes through unchanged. A job owned by another caller is
+// refused in the missing-job shape unless the caller carries read_all, in
+// which case the read is the side-effect-free projection (design section
+// 4.5): the raw status with the conversation spelling stripped and none of
+// the output-gate writes (no handle mint, no promotion, no session-state
+// cleanup), and the answer carries no conversation id at all. A job with no
+// recorded caller (a v1-shaped record) also reads as missing to a scoped
+// caller: the ACL pipeline never writes such records, so one appearing under
+// an ACL instance is not a job this caller can be shown.
+func (m *Manager) StatusForCaller(scope CallerScope, id string) (Status, error) {
+	if scope.Caller == "" {
+		return m.Status(id)
+	}
+	if err := m.ownershipRefused(id); err != nil {
+		return Status{}, err
+	}
+	meta, err := m.store.Load(id)
+	if err != nil {
+		return Status{}, err
+	}
+	if meta.Caller != scope.Caller {
+		// Fail-closed on both directions: a v1-shaped job (empty caller)
+		// under an ACL instance reads as missing to a scoped caller, and a
+		// foreign caller's job reads as missing without read_all.
+		if meta.Caller == "" || !scope.ReadAll {
+			return Status{}, unknownJobErr(id)
+		}
+		st, err := m.status(id)
+		if err != nil {
+			return Status{}, err
+		}
+		st.ConversationID = ""
+		return st, nil
+	}
+	return m.Status(id)
+}
+
 // status is Status without the policy gates; RestoreAndCollect's startup scan
 // and other internal readers go through here.
 func (m *Manager) status(id string) (Status, error) {

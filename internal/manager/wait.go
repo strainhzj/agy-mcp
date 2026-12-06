@@ -27,10 +27,29 @@ const WaitPollInterval = 250 * time.Millisecond
 // so a terminal job's id is already on disk and there is nothing left to wait
 // for.
 func (m *Manager) WaitTerminal(ctx context.Context, id string, deadline time.Time, onTick func(Status)) (Status, bool, error) {
+	return m.waitTerminalWith(m.Status, ctx, id, deadline, onTick)
+}
+
+// WaitTerminalForCaller is WaitTerminal under a caller scope (design section
+// 4.5): every poll read goes through StatusForCaller, so a cross-caller wait
+// with read_all never runs the owner's output-gate writes mid-poll, and a
+// caller without the grant fails before any polling. The streamed progress
+// statuses carry the same projection (no conversation spelling), so a
+// notification stream cannot leak what the final answer strips.
+func (m *Manager) WaitTerminalForCaller(scope CallerScope, ctx context.Context, id string, deadline time.Time, onTick func(Status)) (Status, bool, error) {
+	if _, err := m.StatusForCaller(scope, id); err != nil {
+		return Status{}, false, err
+	}
+	return m.waitTerminalWith(func(sid string) (Status, error) {
+		return m.StatusForCaller(scope, sid)
+	}, ctx, id, deadline, onTick)
+}
+
+func (m *Manager) waitTerminalWith(read func(string) (Status, error), ctx context.Context, id string, deadline time.Time, onTick func(Status)) (Status, bool, error) {
 	ticker := time.NewTicker(WaitPollInterval)
 	defer ticker.Stop()
 	for {
-		st, err := m.Status(id)
+		st, err := read(id)
 		if err != nil {
 			return Status{}, false, err
 		}

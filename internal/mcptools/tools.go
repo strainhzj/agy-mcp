@@ -685,13 +685,16 @@ func NewServer(mgr *manager.Manager) *mcp.Server {
 		Title:       "Check an agy job",
 		Annotations: annReadLocal,
 		Description: "Check an agy job once, without blocking. Use it for a single snapshot, or to check several jobs in turn; when the next step depends on one job's result, prefer a single agy_wait over a poll loop. Checking a still-running job is cheap, but every check on a finished one re-reads its full output, so collect a result once rather than repeatedly.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in statusInput) (*mcp.CallToolResult, statusOutput, error) {
-		st, err := mgr.Status(in.JobID)
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in statusInput) (*mcp.CallToolResult, statusOutput, error) {
+		scope := callerScope(req)
+		st, err := mgr.StatusForCaller(scope, in.JobID)
 		if err != nil {
 			return nil, statusOutput{}, err
 		}
 		if st.State != manager.StateRunning {
-			markCollected(mgr, in.JobID)
+			// Owner-only write: a cross-caller read_all projection must not
+			// record the owner's collected marker (design section 4.5).
+			mgr.MarkCollectedForCaller(scope, in.JobID)
 		}
 		out := toStatusOutput(st)
 		out.Quota = quotaFor(mgr)
@@ -703,8 +706,10 @@ func NewServer(mgr *manager.Manager) *mcp.Server {
 		Title:       "Cancel an agy job",
 		Annotations: annCancel,
 		Description: "Stop a running agy job: asks its supervisor to terminate the agy process tree. Use it to abandon a job whose result is no longer needed, or one that is stuck; there is no resume, so continuing the work means a new agy_run. Before re-sending the prompt, read the cancelled job with agy_status: a cancelled run still carries whatever text it produced, and a run agy had already finished carries a complete, non-partial answer, so re-running it would pay for the same work twice. Termination is asynchronous, so the returned state is usually still running and settles to cancelled a moment later; that is a delivered cancel, not a failed one. Calling it on an already-finished job is a harmless no-op. Files the delegated agent already wrote are not rolled back.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in cancelInput) (*mcp.CallToolResult, cancelOutput, error) {
-		if err := mgr.Cancel(in.JobID); err != nil {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in cancelInput) (*mcp.CallToolResult, cancelOutput, error) {
+		// Cancel binds the job's creator (design section 1.3-5); read_all
+		// does not cross the line (it grants reads, never lifecycle writes).
+		if err := mgr.CancelForCaller(callerScope(req), in.JobID); err != nil {
 			return nil, cancelOutput{}, err
 		}
 		// Cancel itself succeeded; report the resulting state, or "unknown" if the

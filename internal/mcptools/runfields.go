@@ -333,7 +333,7 @@ func runSyncHandler[In any](mgr *manager.Manager, pol policy.Policy, conv func(I
 		if err != nil {
 			return nil, runSyncOutput{}, err
 		}
-		out, err := awaitJob(ctx, req, mgr, job.ID, time.Now().Add(wait))
+		out, err := awaitJob(ctx, req, mgr, job.ID, time.Now().Add(wait), callerScope(req))
 		if err != nil {
 			return nil, runSyncOutput{}, err
 		}

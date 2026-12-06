@@ -39,3 +39,20 @@ func (m *Manager) MarkDismissed(id string) error {
 func (m *Manager) Dismissed(id string) bool {
 	return m.store.Dismissed(id)
 }
+
+// MarkCollectedForCaller is the caller-scoped collected marker (design
+// section 4.5): a cross-caller read with read_all must not write the owner's
+// marker, so a non-owner read silently skips it (the marker is best effort
+// and skipping costs one redundant wake, never a lost one). An unscoped call
+// is the v1 shape and passes through.
+func (m *Manager) MarkCollectedForCaller(scope CallerScope, id string) {
+	if scope.Caller == "" {
+		_ = m.MarkCollected(id)
+		return
+	}
+	meta, err := m.store.Load(id)
+	if err != nil || meta.Caller != scope.Caller {
+		return
+	}
+	_ = m.MarkCollected(id)
+}

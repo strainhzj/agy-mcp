@@ -84,6 +84,12 @@ const (
 	ExitSpawnFail = 127 // the supervisor could not start agy
 	ExitSIGINT    = 130 // agy exited via SIGINT (128+2); treated as a cancel
 	ExitSIGTERM   = 143 // agy terminated by SIGTERM (128+15); cancel or timeout kill
+	// ExitWsLockBusy is written by the manager's synthetic admission refusal
+	// (design section 4.4-2): the workspace lock was held, so no agy process
+	// ever ran and there is no output to recover. 125 is unused by the shell
+	// conventions this table avoids (126 not-executable, 127 not-found, 128
+	// out-of-range signal).
+	ExitWsLockBusy = 125
 )
 
 // Job-directory file contract. Every package that touches a job dir (jobstore,
@@ -98,6 +104,11 @@ const (
 	CancelFile   = "cancel"        // manager -> supervisor cancel request sentinel
 	ProgressFile = "progress.json" // latest stream position (atomic rewrite)
 	ResultFile   = "result.json"   // terminal stream-json result payload (written once)
+	// WsLockBusyFile is the workspace-lock refusal marker (design section
+	// 4.4-2). It is the classification's source of truth: a synthetic job
+	// writes it together with the exit sentinel, and the derivation reads the
+	// marker, so the reason never depends on the exit code alone.
+	WsLockBusyFile = "wslock_busy"
 	// CollectedFile is the marker an MCP tool writes as it returns a job's
 	// terminal outcome, so hook-wait can skip a wake that would carry nothing new
 	// (issue #194). It does not prove the client received the response. Existence
@@ -139,12 +150,17 @@ const (
 // job directory with the corresponding file name. They are the shared spelling
 // for callers that hold only the directory (the supervisor, the manager's
 // status reader) rather than a store id.
-func MetaPath(dir string) string                { return filepath.Join(dir, MetaFile) }
-func OutPath(dir string) string                 { return filepath.Join(dir, OutFile) }
-func ErrPath(dir string) string                 { return filepath.Join(dir, ErrFile) }
-func ExitCodePath(dir string) string            { return filepath.Join(dir, ExitCodeFile) }
-func ProgressPath(dir string) string            { return filepath.Join(dir, ProgressFile) }
-func ResultPath(dir string) string              { return filepath.Join(dir, ResultFile) }
+func MetaPath(dir string) string     { return filepath.Join(dir, MetaFile) }
+func OutPath(dir string) string      { return filepath.Join(dir, OutFile) }
+func ErrPath(dir string) string      { return filepath.Join(dir, ErrFile) }
+func ExitCodePath(dir string) string { return filepath.Join(dir, ExitCodeFile) }
+
+// WsLockBusyPath is the workspace-lock refusal marker path in a job dir
+// (design section 4.4-2).
+func ProgressPath(dir string) string { return filepath.Join(dir, ProgressFile) }
+func ResultPath(dir string) string   { return filepath.Join(dir, ResultFile) }
+
+func WsLockBusyPath(dir string) string          { return filepath.Join(dir, WsLockBusyFile) }
 func OwnershipPath(dir string) string           { return filepath.Join(dir, OwnershipFile) }
 func InstanceRecordPath(stateDir string) string { return filepath.Join(stateDir, InstanceRecordFile) }
 
@@ -338,6 +354,15 @@ func LoadDir(dir string) (Meta, error) {
 // simpler to reason about.
 func WriteExitCodeDir(dir string, code int) error {
 	return writeFileAtomicDurable(dir, ExitCodeFile, []byte(strconv.Itoa(code)))
+}
+
+// WriteWsLockBusyDir writes the workspace-lock refusal marker into a job
+// directory (design section 4.4-2). The marker is the classification's
+// source of truth for the synthetic admission refusal; it is written before
+// the exit sentinel, keeping the marker-before-sentinel order the other
+// completion paths follow.
+func WriteWsLockBusyDir(dir string) error {
+	return writeFileAtomicDurable(dir, WsLockBusyFile, []byte("1"))
 }
 
 // WriteCancelDir creates a job's cancel sentinel. Windows polls it for the

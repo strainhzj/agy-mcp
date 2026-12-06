@@ -84,9 +84,9 @@ type Holder struct {
 	// SupervisorPID, SupervisorTicks and BootID pin the supervisor process
 	// the same way the job store pins a supervisor: all three must match for
 	// the sweep to believe the process is the recorded supervisor.
-	SupervisorPID    int    `json:"supervisor_pid"`
-	SupervisorTicks  uint64 `json:"supervisor_ticks"`
-	BootID           string `json:"boot_id"`
+	SupervisorPID   int    `json:"supervisor_pid"`
+	SupervisorTicks uint64 `json:"supervisor_ticks"`
+	BootID          string `json:"boot_id"`
 	// CgroupPath is the supervisor's delegated cgroup (W1 wiring); empty
 	// until that lands, in which case the sweep treats population as
 	// unverifiable.

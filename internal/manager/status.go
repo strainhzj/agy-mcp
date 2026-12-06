@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -93,6 +94,7 @@ const (
 const (
 	ReasonQuotaExhausted = "quota_exhausted" // agy hit a provider quota, rate-limit or AI credits wall; transient unless Status.Retryable is false
 	ReasonTimeout        = "timeout"         // the run outlived its timeout: agy-mcp killed it, or agy's own --print-timeout cut the turn short
+	ReasonWsLockBusy     = "wslock_busy"     // the workspace lock was held at admission (design section 4.4-2); no agy process ran and the marker file is the classification's source of truth
 	ReasonSpawnFailed    = "spawn_failed"    // the agy binary could not be started, or agy itself exited 127 (one exit sentinel covers both)
 	ReasonAgyError       = "agy_error"       // agy itself reported an error, exited non-zero, refused tool actions under its permission policy, or returned an indeterminate result
 	ReasonInterrupted    = "interrupted"     // the job process vanished without writing a result
@@ -313,6 +315,15 @@ func (m *Manager) StatusForCaller(scope CallerScope, id string) (Status, error) 
 	return m.Status(id)
 }
 
+// wsLockBusyMarked reports the workspace-lock refusal marker (design section
+// 4.4-2). The marker, not the exit code, is what classifies the reason: the
+// synthetic admission refusal writes both, but the marker is the fact the
+// derivation trusts.
+func wsLockBusyMarked(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, jobstore.WsLockBusyFile))
+	return err == nil
+}
+
 // status is Status without the policy gates; RestoreAndCollect's startup scan
 // and other internal readers go through here.
 func (m *Manager) status(id string) (Status, error) {
@@ -452,6 +463,16 @@ func (m *Manager) statusFromExitCode(dir string, meta jobstore.Meta, st Status, 
 	// The job is terminal, so freeze Elapsed at the completion time rather than
 	// letting it grow forever as time.Since(StartedAt).
 	st.Elapsed = m.frozenElapsed(meta, st.Elapsed)
+	// The workspace-lock marker is the classification's source of truth
+	// (design section 4.4-2): a synthetic admission refusal carries the
+	// marker and the sentinel together, and the marker - not the code - is
+	// what the reason derives from. The refusal produced no agy run, so the
+	// result payload branch below can never apply.
+	if wsLockBusyMarked(dir) {
+		st.State = StateFailed
+		st.FailureReason = ReasonWsLockBusy
+		return st
+	}
 	res, hasResult := readResultPayload(dir)
 	switch code {
 	case 0:

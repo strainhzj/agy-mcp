@@ -22,11 +22,33 @@ import (
 	"strings"
 )
 
-// ManifestSchemaVersion is the only project-manifest contract version this
-// build understands. A manifest carrying any other value is refused rather
-// than guessed at, because a newer manifest may carry rules this build does
-// not implement.
-const ManifestSchemaVersion = 1
+// ManifestSchemaVersion is the v1 project-manifest contract version this
+// build understands, and ManifestSchemaVersionV2 is the writable-instance
+// extension (design plans/write-capability-design.md section 4.1). A manifest
+// carrying any other value is refused rather than guessed at, because a
+// newer manifest may carry rules this build does not implement. The two
+// versions share one shape: v2 adds three fields (workspace_kind,
+// access_ceiling, workspace_epoch) and normalizes a v1 manifest to the
+// snapshot kind with a read-only ceiling, so callers after LoadProjectManifest
+// see one structure regardless of the on-disk version.
+const (
+	ManifestSchemaVersion   = 1
+	ManifestSchemaVersionV2 = 2
+)
+
+// WorkspaceKind names the served-tree form a v2 manifest delivers. snapshot
+// is the read-only staged copy the v1 contract serves; copy is the isolated
+// writable copy a job round writes into (the W1 default for write instances);
+// live is the real project directory behind the section 4.0 trust boundary
+// (W2; the parser accepts the spelling but the startup gate refuses a live
+// instance until W2 delivers its checks).
+type WorkspaceKind string
+
+const (
+	WorkspaceKindSnapshot WorkspaceKind = "snapshot"
+	WorkspaceKindCopy     WorkspaceKind = "copy"
+	WorkspaceKindLive     WorkspaceKind = "live"
+)
 
 // WorkerMountPath is the neutral, worker-view mount point a protected
 // instance serves its project snapshot at. It is fixed by the profile, not
@@ -49,6 +71,14 @@ var manifestFields = []string{
 	"snapshot_fingerprint", "worker_mount", "read_only",
 }
 
+// manifestFieldsV2 extends the v1 set with the writable-instance fields. A
+// v2 manifest must carry workspace_kind and access_ceiling; workspace_epoch
+// is required only for copy and live (the snapshot epoch is the snapshot
+// fingerprint, so the field would repeat it). mounts[] arrives with W2 and is
+// an unknown field until then: a W1 build reading a W2 manifest fails closed.
+var manifestFieldsV2 = append(append([]string{}, manifestFields...),
+	"workspace_kind", "access_ceiling", "workspace_epoch")
+
 // projectIDPattern bounds a project id to characters the launcher can bake
 // into generated scripts and JSON without quoting surprises. It is the same
 // shape the launcher enforces on PI_PROJECT_ID.
@@ -63,12 +93,13 @@ var fingerprintPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 // instance refuses to start without a manifest that satisfies all of these
 // rules.
 type ProjectManifest struct {
-	// SchemaVersion must be ManifestSchemaVersion.
+	// SchemaVersion must be ManifestSchemaVersion or ManifestSchemaVersionV2.
 	SchemaVersion int `json:"schema_version"`
 	// ProjectID is the deployment-assigned project identity.
 	ProjectID string `json:"project_id"`
-	// SnapshotRoot is the host-side absolute path of the read-only snapshot
-	// this instance serves. It is the host side of the WorkerMount mapping.
+	// SnapshotRoot is the host-side absolute path of the tree this instance
+	// serves (the staged snapshot for v1, the workspace copy for v2 copy).
+	// It is the host side of the WorkerMount mapping.
 	SnapshotRoot string `json:"snapshot_root"`
 	// SnapshotFingerprint binds the instance to one snapshot version
 	// ("sha256:<64 hex>").
@@ -77,6 +108,22 @@ type ProjectManifest struct {
 	WorkerMount string `json:"worker_mount"`
 	// ReadOnly must be true: a protected instance serves a read-only snapshot.
 	ReadOnly bool `json:"read_only"`
+	// WorkspaceKind is the v2 served-tree form. A v1 manifest normalizes to
+	// WorkspaceKindSnapshot. Note on the design example: plans section 4.1
+	// sketches a separate workspace_root spelling for the worker view; this
+	// build keeps one host-path field (snapshot_root) and leaves the
+	// /workspace-host worker mapping to the launcher-generated wrapper, so
+	// the manifest carries no field a second writer could let drift.
+	WorkspaceKind WorkspaceKind `json:"workspace_kind"`
+	// AccessCeiling is the deployment's maximum grantable access level. A
+	// snapshot instance is always read-only; copy and live may carry any of
+	// the three levels.
+	AccessCeiling AccessLevel `json:"access_ceiling"`
+	// WorkspaceEpoch identifies one writable generation ("sha256:<64 hex>").
+	// For snapshot it is the snapshot fingerprint; for copy and live the
+	// launcher derives it from project, kind, directory, ceiling and a nonce
+	// persisted next to the manifest, and this field must be present.
+	WorkspaceEpoch string `json:"workspace_epoch"`
 }
 
 // LoadProjectManifest reads and validates the manifest at path. Every failure
@@ -119,9 +166,36 @@ func LoadProjectManifest(path string) (ProjectManifest, error) {
 	if err != nil {
 		return ProjectManifest{}, fmt.Errorf("project manifest %s is not a strict JSON object: %w", path, err)
 	}
-	known := make(map[string]bool, len(manifestFields))
-	for _, name := range manifestFields {
+	// The schema version chooses the field set before any other check: a v2
+	// manifest must not fail on its own new fields, and a v1 manifest must
+	// not gain v2 expectations. A missing or non-numeric version is refused
+	// here rather than left to the decode below, whose error would name the
+	// type instead of the contract.
+	version, err := manifestSchemaVersion(fields)
+	if err != nil {
+		return ProjectManifest{}, fmt.Errorf("project manifest %s: %w", path, err)
+	}
+	knownNames := manifestFields
+	if version == ManifestSchemaVersionV2 {
+		knownNames = manifestFieldsV2
+	}
+	known := make(map[string]bool, len(knownNames))
+	required := make(map[string]bool, len(knownNames))
+	for _, name := range knownNames {
 		known[name] = true
+		required[name] = true
+	}
+	if version == ManifestSchemaVersion {
+		delete(required, "workspace_kind")
+		delete(required, "access_ceiling")
+		delete(required, "workspace_epoch")
+	} else if k, kerr := jsonStringField(fields, "workspace_kind"); kerr != nil || (k != "copy" && k != "live") {
+		// The epoch requirement applies only to the writable kinds, and only
+		// once the kind spelling itself is known: an unknown kind must name
+		// the kind error, not a missing-epoch error.
+		delete(required, "workspace_epoch")
+	}
+	for name := range required {
 		if _, ok := fields[name]; !ok {
 			return ProjectManifest{}, fmt.Errorf("project manifest %s is missing the required field %q", path, name)
 		}
@@ -132,32 +206,115 @@ func LoadProjectManifest(path string) (ProjectManifest, error) {
 	// deployment-owned file the startup gate is meant to verify.
 	for name := range fields {
 		if !known[name] {
-			return ProjectManifest{}, fmt.Errorf("project manifest %s has unknown field %q; the schema allows only: %s", path, name, strings.Join(manifestFields, ", "))
+			return ProjectManifest{}, fmt.Errorf("project manifest %s has unknown field %q; the schema allows only: %s", path, name, strings.Join(knownNames, ", "))
 		}
 	}
 	var m ProjectManifest
 	if err := json.Unmarshal(data, &m); err != nil {
 		return ProjectManifest{}, fmt.Errorf("project manifest %s: %w", path, err)
 	}
-	if m.SchemaVersion != ManifestSchemaVersion {
-		return ProjectManifest{}, fmt.Errorf("project manifest %s has schema_version %d; this build understands version %d", path, m.SchemaVersion, ManifestSchemaVersion)
+	if version == ManifestSchemaVersion {
+		if err := m.normalizeV1(); err != nil {
+			return ProjectManifest{}, fmt.Errorf("project manifest %s: %w", path, err)
+		}
 	}
-	if !projectIDPattern.MatchString(m.ProjectID) {
-		return ProjectManifest{}, fmt.Errorf("project manifest %s has project_id %q; want 1-64 characters of lowercase letters, digits, dot, dash or underscore, starting with a letter or digit", path, m.ProjectID)
+	if version == ManifestSchemaVersionV2 && m.WorkspaceKind == WorkspaceKindSnapshot && m.WorkspaceEpoch == "" {
+		// The snapshot epoch is the fingerprint (design section 4.1): the
+		// field may be omitted on a v2 snapshot manifest and defaults here,
+		// so callers after the loader always see a filled epoch.
+		m.WorkspaceEpoch = m.SnapshotFingerprint
 	}
-	if !filepath.IsAbs(m.SnapshotRoot) {
-		return ProjectManifest{}, fmt.Errorf("project manifest %s has snapshot_root %q; want an absolute host path", path, m.SnapshotRoot)
-	}
-	if !fingerprintPattern.MatchString(m.SnapshotFingerprint) {
-		return ProjectManifest{}, fmt.Errorf("project manifest %s has snapshot_fingerprint %q; want %s followed by 64 lowercase hex characters", path, m.SnapshotFingerprint, FingerprintPrefix)
-	}
-	if m.WorkerMount != WorkerMountPath {
-		return ProjectManifest{}, fmt.Errorf("project manifest %s has worker_mount %q; the protected profile fixes it at %s", path, m.WorkerMount, WorkerMountPath)
-	}
-	if !m.ReadOnly {
-		return ProjectManifest{}, fmt.Errorf("project manifest %s has read_only %v; a protected instance serves a read-only snapshot, so it must be true", path, m.ReadOnly)
+	if err := m.validate(version); err != nil {
+		return ProjectManifest{}, fmt.Errorf("project manifest %s: %w", path, err)
 	}
 	return m, nil
+}
+
+// manifestSchemaVersion reads the schema_version field ahead of the full
+// decode: it must be a JSON number matching one of the understood contract
+// versions, because the version decides which field set the rest of the
+// loader applies.
+func manifestSchemaVersion(fields map[string]json.RawMessage) (int, error) {
+	raw, ok := fields["schema_version"]
+	if !ok {
+		return 0, fmt.Errorf("is missing the required field %q", "schema_version")
+	}
+	var version int
+	if err := json.Unmarshal(raw, &version); err != nil {
+		return 0, fmt.Errorf("has schema_version %s; want the number %d or %d", string(raw), ManifestSchemaVersion, ManifestSchemaVersionV2)
+	}
+	if version != ManifestSchemaVersion && version != ManifestSchemaVersionV2 {
+		return 0, fmt.Errorf("has schema_version %d; this build understands version %d or %d", version, ManifestSchemaVersion, ManifestSchemaVersionV2)
+	}
+	return version, nil
+}
+
+// normalizeV1 fills the v2 fields for a v1 manifest: the snapshot kind, a
+// read-only ceiling, and the fingerprint as the epoch. After this the v2
+// validation runs on one shape, so v1 and v2 manifests cannot drift on what
+// the shared fields mean.
+func (m *ProjectManifest) normalizeV1() error {
+	if m.WorkspaceKind != "" || m.AccessCeiling != "" || m.WorkspaceEpoch != "" {
+		return fmt.Errorf("has schema_version %d but carries v2 fields", ManifestSchemaVersion)
+	}
+	m.WorkspaceKind = WorkspaceKindSnapshot
+	m.AccessCeiling = AccessReadOnly
+	m.WorkspaceEpoch = m.SnapshotFingerprint
+	return nil
+}
+
+// jsonStringField decodes one known-present raw field as a JSON string. It
+// exists for the pre-decode checks that need a field's value before the
+// full decode runs.
+func jsonStringField(fields map[string]json.RawMessage, name string) (string, error) {
+	var s string
+	if err := json.Unmarshal(fields[name], &s); err != nil {
+		return "", err
+	}
+	return s, nil
+}
+
+// validate enforces the shared and per-version field rules after decode and
+// normalization. It is fail-closed: any mismatch is a startup error, never a
+// fallback to a default. The v1 epoch is the fingerprint by construction
+// (normalizeV1), so the copy/live epoch rules only bite on v2 manifests.
+func (m ProjectManifest) validate(version int) error {
+	if !projectIDPattern.MatchString(m.ProjectID) {
+		return fmt.Errorf("has project_id %q; want 1-64 characters of lowercase letters, digits, dot, dash or underscore, starting with a letter or digit", m.ProjectID)
+	}
+	if !filepath.IsAbs(m.SnapshotRoot) {
+		return fmt.Errorf("has snapshot_root %q; want an absolute host path", m.SnapshotRoot)
+	}
+	if !fingerprintPattern.MatchString(m.SnapshotFingerprint) {
+		return fmt.Errorf("has snapshot_fingerprint %q; want %s followed by 64 lowercase hex characters", m.SnapshotFingerprint, FingerprintPrefix)
+	}
+	if m.WorkerMount != WorkerMountPath {
+		return fmt.Errorf("has worker_mount %q; the protected profile fixes it at %s", m.WorkerMount, WorkerMountPath)
+	}
+	if !m.ReadOnly {
+		return fmt.Errorf("has read_only %v; a protected instance serves a read-only snapshot, so it must be true", m.ReadOnly)
+	}
+	switch m.WorkspaceKind {
+	case WorkspaceKindSnapshot, WorkspaceKindCopy, WorkspaceKindLive:
+	default:
+		return fmt.Errorf("has workspace_kind %q; want one of: %s", string(m.WorkspaceKind), strings.Join([]string{string(WorkspaceKindSnapshot), string(WorkspaceKindCopy), string(WorkspaceKindLive)}, ", "))
+	}
+	if _, err := ParseAccessLevel(string(m.AccessCeiling)); err != nil {
+		return fmt.Errorf("has access_ceiling %q; %v", string(m.AccessCeiling), err)
+	}
+	if m.WorkspaceKind == WorkspaceKindSnapshot && m.AccessCeiling != AccessReadOnly {
+		return fmt.Errorf("has workspace_kind %q with access_ceiling %q; a snapshot instance is always read-only", string(m.WorkspaceKind), string(m.AccessCeiling))
+	}
+	if !fingerprintPattern.MatchString(m.WorkspaceEpoch) {
+		return fmt.Errorf("has workspace_epoch %q; want %s followed by 64 lowercase hex characters", m.WorkspaceEpoch, FingerprintPrefix)
+	}
+	if version == ManifestSchemaVersionV2 && m.WorkspaceKind != WorkspaceKindSnapshot && m.WorkspaceEpoch == m.SnapshotFingerprint {
+		// The epoch is the launcher's generation stamp for a writable tree;
+		// reusing the snapshot fingerprint would collapse two generations
+		// into one. Snapshot instances legitimately share it.
+		return fmt.Errorf("has workspace_epoch equal to snapshot_fingerprint for a %s instance; the launcher must derive a generation value", string(m.WorkspaceKind))
+	}
+	return nil
 }
 
 // decodeStrictObject decodes a JSON object into its raw fields, rejecting

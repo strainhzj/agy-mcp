@@ -29,7 +29,7 @@ func TestSpawnPlainForkExec(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stdin.Close()
-	pid, err := SpawnIntoCgroup(0, script, []string{script, "marker"}, nil, "", stdin, f, f)
+	pid, err := SpawnIntoCgroup(0, script, []string{script, "marker"}, nil, "", true, stdin, f, f)
 	if err != nil {
 		t.Fatalf("spawn: %v", err)
 	}
@@ -72,7 +72,7 @@ func TestSpawnIntoCgroupRunsInGroup(t *testing.T) {
 	if err := os.WriteFile(script, []byte("#!/bin/sh\ncat /proc/self/cgroup > \""+obs+"\"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	pid, err := SpawnIntoCgroup(f.Fd(), script, []string{script}, nil, "", nil, nil, nil)
+	pid, err := SpawnIntoCgroup(f.Fd(), script, []string{script}, nil, "", false, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("cgroup spawn: %v", err)
 	}

@@ -64,7 +64,7 @@ var CgroupSpawnUnsupported = syscall.ENOSYS
 // so every pointer the child touches (argv0, argv, env, dir) is marshaled to
 // NUL-terminated bytes before the fork, and the child body is raw syscalls
 // only. This is the same shape the W0-8 probes measured end to end.
-func SpawnIntoCgroup(cgDirFD uintptr, argv0 string, argv []string, env []string, dir string, stdin, stdout, stderr *os.File) (int, error) {
+func SpawnIntoCgroup(cgDirFD uintptr, argv0 string, argv []string, env []string, dir string, newPgroup bool, stdin, stdout, stderr *os.File) (int, error) {
 	if len(argv) == 0 {
 		return -1, fmt.Errorf("empty argv")
 	}
@@ -133,6 +133,11 @@ func SpawnIntoCgroup(cgDirFD uintptr, argv0 string, argv []string, env []string,
 			if d.from != d.to {
 				syscall.RawSyscall(syscall.SYS_DUP2, uintptr(d.from), uintptr(d.to), 0)
 			}
+		}
+		if newPgroup {
+			// Own process group: the supervisor's cancel/timeout escalation
+			// kills -pgid, which must not reach the supervisor itself.
+			syscall.RawSyscall(syscall.SYS_SETPGID, 0, 0, 0)
 		}
 		if dirp != nil {
 			syscall.RawSyscall(sysChdir, uintptr(unsafe.Pointer(dirp)), 0, 0)

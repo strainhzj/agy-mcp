@@ -12,7 +12,7 @@ import (
 // spawning with a migration window. See proc_clone_linux.go.
 var CgroupSpawnUnsupported = syscall.ENOSYS
 
-func SpawnIntoCgroup(cgDirFD uintptr, argv0 string, argv []string, env []string, dir string, stdin, stdout, stderr *os.File) (int, error) {
+func SpawnIntoCgroup(cgDirFD uintptr, argv0 string, argv []string, env []string, dir string, newPgroup bool, stdin, stdout, stderr *os.File) (int, error) {
 	return -1, CgroupSpawnUnsupported
 }
 

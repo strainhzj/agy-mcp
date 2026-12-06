@@ -54,6 +54,7 @@ type protectedRunBase struct {
 	Timeout        string   `json:"timeout,omitempty" jsonschema:"max wall-clock duration for the whole run (Go duration, e.g. 20m); a value over the server's configured maximum, or over 24h, is rejected. On expiry the job normally ends in state failed with failure_reason timeout. Omit to use the server's default"`
 	Priority       string   `json:"priority,omitempty" jsonschema:"normal (default) or optional. optional marks work that may be skipped, such as a peer review, a second opinion or a rubber-duck pass: when the run's model belongs to a quota group at low, critical or exhausted per agy_usage, the run is refused before any job starts, as a tool error naming the group, level, remaining percent and reset time, and the right response is to report the skip rather than retry. Quota that cannot be read, a stale reading, an omitted model with no server default, or a model outside a known group never refuses; normal always runs. Not forwarded to agy, and not part of idempotency_key matching: a retry whose key already names a job returns that job whatever the priority"`
 	IdempotencyKey string   `json:"idempotency_key,omitempty" jsonschema:"optional retry token for agy-mcp job creation. Reusing the same key with the same normalized run request returns the existing job instead of starting another; reusing it with a different request is rejected. Keys are remembered while the job remains in the job store. Use this when a transport failure could leave it ambiguous whether a run already started"`
+	Access         string   `json:"access,omitempty" jsonschema:"requested access level for this run: read-only (default) or workspace-write when the server grants it. The server caps the request by its own ceiling and by your caller identity's maximum; exceeding either refuses the run. An omitted access is read-only"`
 }
 
 // toStartRequest converts the protected input into a StartRequest. It is the
@@ -66,6 +67,7 @@ func (in protectedRunBase) toStartRequest() (manager.StartRequest, error) {
 		Cwd: in.Cwd, Effort: in.Effort, Agent: in.Agent,
 		IdempotencyKey: in.IdempotencyKey,
 		Priority:       in.Priority,
+		Access:         in.Access,
 		// project_rules defaults to true, so only an explicit false opts out.
 		SkipProjectRules: in.ProjectRules != nil && !*in.ProjectRules,
 	}
@@ -277,6 +279,19 @@ func registerRunSyncTool(s *mcp.Server, mgr *manager.Manager, pol policy.Policy)
 
 // runHandler is the shared agy_run body. The raw-key gate runs first, so a
 // request the policy refuses never reaches StartJob and leaves no job dir.
+// callerID extracts the caller identity the auth layer resolved for this
+// request (design section 4.2-2): the SDK middleware verifies the bearer
+// token against the caller ACL table and fills Extra.TokenInfo per request;
+// UserID is the caller row's id. A nil TokenInfo (stdio transport, or an
+// instance without an ACL table) means no caller, which the manager treats
+// as the v1 single-tenant shape.
+func callerID(req *mcp.CallToolRequest) string {
+	if req != nil && req.Extra != nil && req.Extra.TokenInfo != nil {
+		return req.Extra.TokenInfo.UserID
+	}
+	return ""
+}
+
 func runHandler[In any](mgr *manager.Manager, pol policy.Policy, conv func(In) (manager.StartRequest, error)) func(context.Context, *mcp.CallToolRequest, In) (*mcp.CallToolResult, runOutput, error) {
 	return func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, runOutput, error) {
 		if err := rejectDisabledRunKeys(pol, req.Params.Arguments); err != nil {
@@ -286,6 +301,10 @@ func runHandler[In any](mgr *manager.Manager, pol policy.Policy, conv func(In) (
 		if err != nil {
 			return nil, runOutput{}, err
 		}
+		// The caller identity is transport-resolved (never a tool parameter)
+		// and normalize refuses a protected instance whose table does not know
+		// it; the resolved access level is checked in the same step.
+		start.Caller = callerID(req)
 		job, err := mgr.StartJob(start)
 		if err != nil {
 			return nil, runOutput{}, err
@@ -309,6 +328,7 @@ func runSyncHandler[In any](mgr *manager.Manager, pol policy.Policy, conv func(I
 		if err != nil {
 			return nil, runSyncOutput{}, err
 		}
+		start.Caller = callerID(req)
 		job, err := mgr.StartJob(start)
 		if err != nil {
 			return nil, runSyncOutput{}, err

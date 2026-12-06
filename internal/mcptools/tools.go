@@ -37,6 +37,7 @@ type runInput struct {
 	JSONSchema     string   `json:"json_schema,omitempty" jsonschema:"optional JSON Schema to enforce on the run's structured result: pass either an inline schema string or a path to a schema file, and agy constrains the final result to it (in stream-json mode the schema applies to the terminal result event). Omit for an unconstrained free-text result. Useful when the result is consumed programmatically, e.g. extraction, classification, or structured summaries"`
 	Priority       string   `json:"priority,omitempty" jsonschema:"normal (default) or optional. optional marks work that may be skipped, such as a peer review, a second opinion or a rubber-duck pass: when the run's model belongs to a quota group at low, critical or exhausted per agy_usage, the run is refused before any job starts, as a tool error naming the group, level, remaining percent and reset time, and the right response is to report the skip rather than retry. Quota that cannot be read, a stale reading, an omitted model with no server default, or a model outside a known group never refuses; normal always runs. Not forwarded to agy, and not part of idempotency_key matching: a retry whose key already names a job returns that job whatever the priority"`
 	IdempotencyKey string   `json:"idempotency_key,omitempty" jsonschema:"optional retry token for agy-mcp job creation. Reusing the same key with the same normalized run request returns the existing job instead of starting another; reusing it with a different request is rejected. Keys are remembered while the job remains in the job store (24h by default). Use this when a transport failure could leave it ambiguous whether a run already started"`
+	Access         string   `json:"access,omitempty" jsonschema:"requested access level for this run: read-only (default) or workspace-write when the server grants it. The server caps the request by its own ceiling and by your caller identity's maximum; exceeding either refuses the run. An omitted access is read-only"`
 }
 
 // The per-job timeout ceiling lives in policy.MaxTimeoutCeiling, shared with
@@ -189,6 +190,7 @@ func (in runInput) toStartRequest() (manager.StartRequest, error) {
 		Sandbox:        in.Sandbox,
 		IdempotencyKey: in.IdempotencyKey,
 		Priority:       in.Priority,
+		Access:         in.Access,
 		// project_rules defaults to true, so only an explicit false opts out.
 		SkipProjectRules: in.ProjectRules != nil && !*in.ProjectRules,
 	}

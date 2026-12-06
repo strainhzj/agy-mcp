@@ -4,12 +4,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tphakala/agy-mcp/v2/internal/manager"
 	"github.com/tphakala/agy-mcp/v2/internal/policy"
@@ -77,7 +80,40 @@ func HTTPHandler(mgr *manager.Manager, token string) http.Handler {
 		h = installGuard(mgr.HTTPGuard(), h)
 	}
 	h = withAllowedHosts(pol, h)
-	return withBearerAuth(token, http.NewCrossOriginProtection().Handler(h))
+	// The bearer check depends on the deployment's auth shape: a caller ACL
+	// table replaces the single shared token with per-caller verification
+	// (design section 4.2-2), and the legacy check does not run alongside it.
+	crossOrigin := http.NewCrossOriginProtection().Handler(h)
+	if pol.ClientACL != nil {
+		return withCallerAuth(pol, crossOrigin)
+	}
+	return withBearerAuth(token, crossOrigin)
+}
+
+// withCallerAuth verifies the presented bearer token against the caller ACL
+// table through the SDK's native middleware (design section 4.2-2): a valid
+// token fills Extra.TokenInfo per request (UserID = the caller row's id,
+// which the tool handlers read to scope jobs), an unknown token is an
+// auth.ErrInvalidToken, and AllowMissingExpiration opts out of the OAuth
+// expiry check because ACL rows carry no expiry. Per-caller tokens replace
+// the single shared token entirely: the legacy single-token check does not
+// run alongside the table.
+func withCallerAuth(pol policy.Policy, h http.Handler) http.Handler {
+	verifier := func(_ context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
+		sum := sha256.Sum256([]byte(token))
+		row, ok := pol.ClientACL.TokenCaller(hex.EncodeToString(sum[:]))
+		if !ok {
+			return nil, fmt.Errorf("%w: unknown token", auth.ErrInvalidToken)
+		}
+		return &auth.TokenInfo{
+			UserID: row.CallerID,
+			Extra: map[string]any{
+				"agy_max_access": string(row.MaxAccess),
+				"agy_read_all":   row.ReadAll,
+			},
+		}, nil
+	}
+	return auth.RequireBearerToken(verifier, &auth.RequireBearerTokenOptions{AllowMissingExpiration: true})(h)
 }
 
 // withAllowedHosts refuses a request whose Host header is outside the

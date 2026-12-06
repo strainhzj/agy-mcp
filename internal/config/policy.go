@@ -62,6 +62,18 @@ const (
 	// EnvSnapshotFingerprint is the optional deployment-side assertion of the
 	// manifest's snapshot fingerprint; it cross-checks, never substitutes.
 	EnvSnapshotFingerprint = "AGY_MCP_SNAPSHOT_FINGERPRINT"
+	// EnvClientACL is the absolute path of the staged caller ACL table
+	// (design section 4.2-2). Under the pi profile it is required when the
+	// manifest grants any access above read-only (a writable instance cannot
+	// resolve callers without the table) and must be unset-or-valid
+	// otherwise, so a v1 read-only deployment keeps its single-token shape.
+	EnvClientACL = "AGY_MCP_CLIENT_ACL"
+	// EnvWorkspaceMinFree is the free-space threshold (bytes) the write
+	// admission gate enforces on every host-backed writable source (design
+	// sections 4.3 and 4.4-6). It is required under the pi profile when the
+	// manifest grants any access above read-only; until it is set, write and
+	// ops admissions refuse (fail-closed).
+	EnvWorkspaceMinFree = "AGY_MCP_WORKSPACE_MIN_FREE"
 	// EnvSyncWaitCap overrides the inline-wait ceiling for agy_run_sync and
 	// agy_wait. It lives here (not with its reader in mcptools) so the doctor
 	// can report how it resolved without an import cycle.
@@ -476,6 +488,12 @@ func resolvePolicy(c *Config) error {
 		if err := loadProjectManifest(c); err != nil {
 			return err
 		}
+		if err := resolveCallerACL(c); err != nil {
+			return err
+		}
+		if err := resolveWorkspaceMinFree(c); err != nil {
+			return err
+		}
 		if err := applyProfileRequirements(c); err != nil {
 			return err
 		}
@@ -788,10 +806,64 @@ func loadProjectManifest(c *Config) error {
 	p.SnapshotFingerprint = m.SnapshotFingerprint
 	p.SnapshotRoot = snapshot
 	p.WorkerMount = m.WorkerMount
+	p.WorkspaceKind = m.WorkspaceKind
+	p.AccessCeiling = m.AccessCeiling
+	p.WorkspaceEpoch = m.WorkspaceEpoch
 	// The manifest's project identity is what the ownership records carry, so
 	// the resolved Config mirrors it rather than keeping a second spelling.
 	c.ProjectID = m.ProjectID
 	c.SnapshotFingerprint = m.SnapshotFingerprint
+	return nil
+}
+
+// resolveCallerACL loads the staged caller ACL table when the deployment
+// requires one. The rule is the design's (section 4.2-2): a ceiling above
+// read-only cannot resolve callers without the table (refuse the start),
+// while a read-only instance may omit it so a v1 deployment keeps its
+// single-token shape. A set-but-invalid path is always an error: the
+// deployment named the table, so a broken one is a startup failure, not a
+// silent downgrade to no ACL.
+func resolveCallerACL(c *Config) error {
+	p := &c.Policy
+	path := os.Getenv(EnvClientACL)
+	higherThanReadOnly := p.AccessCeiling != "" && p.AccessCeiling != policy.AccessReadOnly
+	if path == "" {
+		if higherThanReadOnly {
+			return fmt.Errorf("%s is required under profile %s when the manifest grants access above read-only (ceiling %q): a writable instance must resolve callers to ownership records", EnvClientACL, policy.ProfilePi, string(p.AccessCeiling))
+		}
+		return nil
+	}
+	acl, err := policy.LoadClientACL(path)
+	if err != nil {
+		return err
+	}
+	p.ClientACL = &acl
+	return nil
+}
+
+// resolveWorkspaceMinFree parses AGY_MCP_WORKSPACE_MIN_FREE (design sections
+// 4.3 and 4.4-6). Under the pi profile it is required when the ceiling allows
+// any write; until it is set the admission gate refuses write and ops jobs
+// (fail-closed), because a missing threshold must not silently disable the
+// flood gate on a writable source.
+func resolveWorkspaceMinFree(c *Config) error {
+	p := &c.Policy
+	raw := os.Getenv(EnvWorkspaceMinFree)
+	higherThanReadOnly := p.AccessCeiling != "" && p.AccessCeiling != policy.AccessReadOnly
+	if raw == "" {
+		if higherThanReadOnly {
+			return fmt.Errorf("%s is required under profile %s when the manifest grants access above read-only (ceiling %q): the write admission gate refuses jobs until a threshold is set", EnvWorkspaceMinFree, policy.ProfilePi, string(p.AccessCeiling))
+		}
+		return nil
+	}
+	n, err := parseByteSize(EnvWorkspaceMinFree, raw)
+	if err != nil {
+		return err
+	}
+	if !higherThanReadOnly {
+		return fmt.Errorf("%s=%q is set but the manifest grants no access above read-only (ceiling %q); unset it for a read-only instance", EnvWorkspaceMinFree, raw, string(p.AccessCeiling))
+	}
+	p.WorkspaceMinFreeBytes = n
 	return nil
 }
 
@@ -1066,14 +1138,37 @@ func verifyDeploymentRecord(c *Config) error {
 	if err != nil {
 		return fmt.Errorf("profile %s requires the deployment record %s in the state directory %s: %w; deploy the instance with its controlled launcher (deploy/launch-pi.sh), which writes the record before the server starts", policy.ProfilePi, jobstore.InstanceRecordFile, c.StateDir, err)
 	}
-	if rec.Contract != jobstore.InstanceContract {
-		return fmt.Errorf("deployment record contract %d is not understood by this build (want %d); redeploy the instance with its launcher", rec.Contract, jobstore.InstanceContract)
+	if rec.Contract != jobstore.InstanceContract && rec.Contract != jobstore.InstanceContractV2 {
+		return fmt.Errorf("deployment record contract %d is not understood by this build (want %d or %d); redeploy the instance with its launcher", rec.Contract, jobstore.InstanceContract, jobstore.InstanceContractV2)
 	}
 	if rec.ProjectID != c.ProjectID || rec.InstanceID != c.InstanceID {
 		return fmt.Errorf("deployment record names project %q instance %q; this server is configured for project %q instance %q: the state directory belongs to another deployment", rec.ProjectID, rec.InstanceID, c.ProjectID, c.InstanceID)
 	}
 	if rec.SnapshotFingerprint == "" {
 		return fmt.Errorf("deployment record carries no snapshot fingerprint; redeploy the instance so ownership and replays bind to a snapshot version")
+	}
+	// A v1 record can only serve the snapshot kind: the v2 fields it lacks
+	// mean the read-only ceiling, and a manifest claiming any higher ceiling
+	// with a v1 record means the deployment is half-upgraded (a v2 manifest
+	// with a v1-shaped record).
+	higherThanReadOnly := c.Policy.AccessCeiling != "" && c.Policy.AccessCeiling != policy.AccessReadOnly
+	if rec.Contract == jobstore.InstanceContract && higherThanReadOnly {
+		return fmt.Errorf("deployment record contract %d carries no writable-instance fields but the manifest grants ceiling %q; redeploy the instance so the launcher writes a contract-%d record", rec.Contract, string(c.Policy.AccessCeiling), jobstore.InstanceContractV2)
+	}
+	// The v2 fields, when present, are the record's copy of the manifest's
+	// contract; both were written by the same launcher run, so a mismatch
+	// means a half-configured deployment (a stale record against a new
+	// manifest, or the reverse) and picking either side would silently
+	// rebind the writable generation.
+	if rec.Contract == jobstore.InstanceContractV2 {
+		if rec.WorkspaceKind == "" || rec.AccessCeiling == "" || rec.WorkspaceEpoch == "" {
+			return fmt.Errorf("deployment record contract %d is missing writable-instance fields (workspace_kind, access_ceiling, workspace_epoch); redeploy the instance", rec.Contract)
+		}
+		if c.Policy.WorkspaceEpoch != "" {
+			if rec.WorkspaceKind != string(c.Policy.WorkspaceKind) || rec.AccessCeiling != string(c.Policy.AccessCeiling) || rec.WorkspaceEpoch != c.Policy.WorkspaceEpoch {
+				return fmt.Errorf("deployment record names workspace %s/%s/%s; the manifest names %s/%s/%s; redeploy the instance so both name the same writable generation", rec.WorkspaceKind, rec.AccessCeiling, rec.WorkspaceEpoch, string(c.Policy.WorkspaceKind), string(c.Policy.AccessCeiling), c.Policy.WorkspaceEpoch)
+			}
+		}
 	}
 	// The manifest and the deployment record are two records of the same
 	// snapshot version, written by the same launcher run. When they disagree the

@@ -200,6 +200,26 @@ type Policy struct {
 	// WorkerMountPath by the profile; a non-profile policy leaves it empty and
 	// performs no mapping.
 	WorkerMount string
+	// WorkspaceKind, AccessCeiling and WorkspaceEpoch carry the manifest's
+	// writable-instance contract (design section 4.1). A v1 manifest
+	// normalizes to the snapshot kind with a read-only ceiling and the
+	// fingerprint as the epoch, so every consumer sees one shape. The ceiling
+	// bounds every call's resolved access; the epoch names the writable
+	// generation ownership records carry.
+	WorkspaceKind  WorkspaceKind
+	AccessCeiling  AccessLevel
+	WorkspaceEpoch string
+	// ClientACL is the caller authorization table a protected instance loads
+	// when the deployment grants any access above read-only (design section
+	// 4.2-2). Nil means no ACL is configured, which a read-only instance
+	// permits (v1 deployments keep their single-token shape) and any higher
+	// ceiling refuses at startup. AGY_MCP_CLIENT_ACL.
+	ClientACL *ClientACL
+	// WorkspaceMinFreeBytes is the free-space threshold the write admission
+	// gate enforces on every host-backed writable source (design section
+	// 4.4-6). Zero means unset, which refuses write and ops admissions until
+	// the deployment names a threshold. AGY_MCP_WORKSPACE_MIN_FREE.
+	WorkspaceMinFreeBytes int64
 	// DisableJSONSchema refuses every non-empty json_schema, including a valid
 	// inline object. The pi profile sets it; other deployments use
 	// InlineJSONSchemaOnly for the softer rule.

@@ -155,7 +155,16 @@ func WriteOwnershipFile(dir string, b []byte) error {
 // understands. Raising it is deliberate: a server must refuse a record written
 // by a newer launcher contract rather than guess at fields it cannot see, the
 // same way a lower agyver.Required is refused.
-const InstanceContract = 1
+//
+// InstanceContractV2 is the writable-instance extension (design
+// plans/write-capability-design.md section 4.1): a v2 record adds
+// workspace_kind, access_ceiling and workspace_epoch, all of which must match
+// the project manifest. A v1 record stays valid for a snapshot (read-only)
+// instance; a writable instance requires a v2 record.
+const (
+	InstanceContract   = 1
+	InstanceContractV2 = 2
+)
 
 // InstanceRecord is the deployment record described at InstanceRecordFile.
 // The launcher writes it; config.Resolve reads and verifies it under the pi
@@ -172,6 +181,15 @@ type InstanceRecord struct {
 	// replay to one snapshot version: new content over the same paths must be
 	// a redeployment, never a silent continuation of old answers.
 	SnapshotFingerprint string `json:"snapshot_fingerprint"`
+	// WorkspaceKind, AccessCeiling and WorkspaceEpoch are the v2 record's
+	// writable-instance fields (contract 2 only): the served-tree form, the
+	// deployment's access ceiling and the launcher-derived generation stamp.
+	// All three must match the project manifest; a v1 record leaves them
+	// empty, which the startup verification treats as the snapshot kind with
+	// a read-only ceiling.
+	WorkspaceKind  string `json:"workspace_kind,omitempty"`
+	AccessCeiling  string `json:"access_ceiling,omitempty"`
+	WorkspaceEpoch string `json:"workspace_epoch,omitempty"`
 }
 
 // WriteInstanceRecord atomically and durably writes the deployment record to

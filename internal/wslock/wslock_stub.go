@@ -21,3 +21,5 @@ func WriteHolder(stateDir string, h Holder) error { return errStub }
 func RemoveHolder(stateDir, jobID string) error { return errStub }
 
 func LoadHolders(stateDir string) ([]Holder, error) { return nil, errStub }
+
+func loadHolder(stateDir, jobID string) (Holder, error) { return Holder{}, errStub }

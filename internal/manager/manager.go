@@ -899,6 +899,19 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 		return Job{}, err
 	}
 
+	// The workspace admission (design section 4.4-2): serialized by ws-adm,
+	// sweep crash residue from the holder registry, then probe the workspace
+	// lock. Contention refuses before any job exists (the lock's binding
+	// acquisition happens in the supervisor, whose failure writes the
+	// wslock_busy marker plus the ExitWsLockBusy sentinel onto the real job
+	// dir). Only writable instances run the machinery: a read-only ceiling
+	// (every v1 deployment) keeps upstream behavior untouched.
+	if p := m.cfg.Policy; p.Protected() && p.AccessCeiling != "" && p.AccessCeiling != policy.AccessReadOnly {
+		if err := m.admitWorkspace(req.accessResolved); err != nil {
+			return Job{}, err
+		}
+	}
+
 	// The skip-permissions decision is a policy property, so it rides through
 	// the args builder explicitly and reaches sameRequest too: a keyless retry
 	// of a pre-request-key job compares literal argv, and a flipped policy

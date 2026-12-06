@@ -145,3 +145,19 @@ func LoadHolders(stateDir string) ([]Holder, error) {
 func stringsHasSuffix(s, suffix string) bool {
 	return len(s) >= len(suffix) && s[len(s)-len(suffix):] == suffix
 }
+
+// loadHolder decodes one row; an empty JobID means the row was absent.
+func loadHolder(stateDir, jobID string) (Holder, error) {
+	b, err := os.ReadFile(HolderPath(stateDir, jobID))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return Holder{}, nil
+		}
+		return Holder{}, fmt.Errorf("read holder row %s: %w", jobID, err)
+	}
+	var j holderJSON
+	if err := json.Unmarshal(b, &j); err != nil {
+		return Holder{}, fmt.Errorf("decode holder row %s: %w", jobID, err)
+	}
+	return holderFromJSON(j), nil
+}

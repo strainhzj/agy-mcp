@@ -100,6 +100,21 @@ func HolderPath(stateDir, jobID string) string {
 	return filepath.Join(stateDir, HoldersDirName, jobID+".json")
 }
 
+// ErrNoHolder reports a missing registry row.
+var ErrNoHolder = errors.New("no holder row")
+
+// LoadHolder reads one acquisition row. ErrNoHolder when absent.
+func LoadHolder(stateDir, jobID string) (Holder, error) {
+	h, err := loadHolder(stateDir, jobID)
+	if err != nil {
+		return Holder{}, err
+	}
+	if h.JobID == "" {
+		return Holder{}, ErrNoHolder
+	}
+	return h, nil
+}
+
 // holdersDir is the registry directory for a state dir.
 func holdersDir(stateDir string) string {
 	return filepath.Join(stateDir, HoldersDirName)

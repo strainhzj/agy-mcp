@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -15,7 +16,9 @@ import (
 
 	"github.com/tphakala/agy-mcp/v2/internal/config"
 	"github.com/tphakala/agy-mcp/v2/internal/jobstore"
+	"github.com/tphakala/agy-mcp/v2/internal/policy"
 	"github.com/tphakala/agy-mcp/v2/internal/proc"
+	"github.com/tphakala/agy-mcp/v2/internal/wslock"
 )
 
 // killGrace is how long the supervisor waits after SIGTERM before escalating to
@@ -240,6 +243,45 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 		return err
 	}
 
+	// The workspace lock (design section 4.4-2): the supervisor holds it for
+	// the job's whole lifetime, so a manager crash cannot drop a running
+	// job's claim (W0-6b). Read-only tiers take LOCK_SH (shared holders
+	// coexist); write and ops take LOCK_EX. Contention is a refusal, not a
+	// wait: the wslock_busy marker plus the ExitWsLockBusy sentinel turn this
+	// job into a failed status whose reason classifies from the marker. Jobs
+	// with no recorded access (the v1 read-only shape) take no lock machinery
+	// at all, so a v1 deployment's supervisor behavior is unchanged.
+	if m.Access != "" {
+		lockMode := wslock.ModeShared
+		if m.Access == string(policy.AccessWorkspaceWrite) || m.Access == string(policy.AccessOps) {
+			lockMode = wslock.ModeExclusive
+		}
+		stateDir := filepath.Dir(filepath.Dir(jobDir))
+		unlock, lockErr := wslock.TryLock(stateDir, lockMode)
+		if lockErr != nil {
+			_ = jobstore.WriteWsLockBusyDir(jobDir)
+			_ = jobstore.WriteExitCodeDir(jobDir, jobstore.ExitWsLockBusy)
+			return fmt.Errorf("workspace lock: %w", lockErr)
+		}
+		defer unlock()
+		holder := wslock.Holder{
+			JobID: m.ID, Mode: lockMode,
+			SupervisorPID: os.Getpid(),
+		}
+		if ticks, ok := selfStartTimeTicks(); ok {
+			holder.SupervisorTicks = ticks
+		}
+		holder.BootID = selfBootID()
+		// armed: the worker exists only after cmd.Start, and the running state
+		// is recorded there; a holder still armed past a dead supervisor means
+		// the worker never reached the barrier (the sweep removes it).
+		holder.WorkerState = wslock.WorkerArmed
+		if err := wslock.WriteHolder(stateDir, holder); err != nil {
+			return fmt.Errorf("record holder: %w", err)
+		}
+		defer wslock.RemoveHolder(stateDir, m.ID)
+	}
+
 	// Arm cancel detection first, before opening the job files and starting agy. A
 	// cancel (SIGTERM on Linux, a sentinel file on Windows) arriving during this
 	// startup window would otherwise be missed, leaving agy with nobody to
@@ -365,6 +407,16 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 		_ = pw.Close()
 		_ = jobstore.WriteExitCodeDir(jobDir, jobstore.ExitSpawnFail)
 		return err
+	}
+	// The worker is past the spawn line: record running so a dead supervisor
+	// with a running holder tells the sweep the worker may still live (the
+	// delegated-cgroup population check finishes that verdict, design section
+	// 4.4-2).
+	if m.Access != "" {
+		if h, err := wslock.LoadHolder(filepath.Dir(filepath.Dir(jobDir)), m.ID); err == nil {
+			h.WorkerState = wslock.WorkerRunning
+			_ = wslock.WriteHolder(filepath.Dir(filepath.Dir(jobDir)), h)
+		}
 	}
 	// Drop the parent's write end now that the child holds its own, so the reader
 	// sees EOF once agy and its descendants are gone. Keeping it open here would

@@ -45,6 +45,13 @@ type Meta struct {
 	// audit, and degraded, the reason the recommendation was not used, when
 	// the run fell back. nil when model-decision routing is off.
 	Decision *DecisionRecord `json:"decision,omitempty"`
+	// Access and Caller record the writable-instance identity of the job
+	// (design section 4.4-1): the resolved access level and the caller the
+	// auth layer bound to the request. Both are empty on deployments without
+	// the ACL (v1 shape), and they gate the caller-scoped reads and the
+	// per-caller job visibility.
+	Access string `json:"access,omitempty"`
+	Caller string `json:"caller,omitempty"`
 }
 
 // DecisionRecord is the audit trail of one model-selection decision (or its

@@ -119,6 +119,12 @@ type jobOwnership struct {
 	ProjectID           string `json:"project_id"`
 	InstanceID          string `json:"instance_id"`
 	SnapshotFingerprint string `json:"snapshot_fingerprint,omitempty"`
+	// Access and Caller carry the writable-instance identity (design section
+	// 4.4-1): the resolved access level and the owning caller. Both are empty
+	// on v1 deployments; write admission reads the access level to decide
+	// which matrix row and which mount set the worker gets.
+	Access string `json:"access,omitempty"`
+	Caller string `json:"caller,omitempty"`
 }
 
 // writeOwnership stamps the ownership record onto a freshly created job dir.
@@ -126,7 +132,7 @@ type jobOwnership struct {
 // agy process ever works in a dir a protected instance would refuse on a
 // later read. On failure the caller removes the dir; a protected instance
 // never keeps a job it could not attribute.
-func (m *Manager) writeOwnership(dir string) error {
+func (m *Manager) writeOwnership(dir string, req StartRequest) error {
 	if !m.cfg.Policy.Protected() {
 		return nil
 	}
@@ -135,6 +141,8 @@ func (m *Manager) writeOwnership(dir string) error {
 		ProjectID:           m.cfg.ProjectID,
 		InstanceID:          m.cfg.InstanceID,
 		SnapshotFingerprint: m.cfg.SnapshotFingerprint,
+		Access:              req.accessResolved,
+		Caller:              req.Caller,
 	})
 	if err != nil {
 		return err

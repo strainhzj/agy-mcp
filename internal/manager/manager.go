@@ -170,6 +170,24 @@ type StartRequest struct {
 	ContinueLatest   bool     // resolve cwd's latest conversation before the run
 	Cwd              string   // optional; defaults to process cwd
 	Timeout          time.Duration
+	// Access is the raw access level a caller asked for (design section 3.2:
+	// read-only/workspace-write/ops; empty resolves to read-only). It is
+	// resolved against the manifest ceiling and the caller's ACL maximum in
+	// normalize; only the resolved value reaches meta, ownership and the
+	// request key. Unprotected deployments leave it empty.
+	Access string
+	// Caller is the caller identity the auth layer resolved from the bearer
+	// token (design section 4.2-2: TokenInfo UserID). It is never derived
+	// from a tool parameter, reaches meta and ownership, and is refused when
+	// the ACL table does not know it. Unprotected deployments leave it
+	// empty.
+	Caller string
+
+	// accessResolved is the access level normalize resolved for this request
+	// (empty before normalize and on unprotected deployments, where the
+	// concept does not exist). requestKey hashes it and meta/ownership carry
+	// it: a retry whose resolved access differs is a different request.
+	accessResolved string
 
 	// sessionHandle is the resolved handle a continuation continues:
 	// checkSessionPolicy records it when it swaps the caller's handle for the
@@ -689,6 +707,21 @@ func (m *Manager) normalizeRequest(req StartRequest) (StartRequest, error) {
 	if err := m.checkSessionPolicy(&req); err != nil {
 		return StartRequest{}, err
 	}
+	// The caller identity and the access level resolve before anything else
+	// that could return job-affecting state: both reach meta, ownership and
+	// the request key, and an unknown caller must fail the call outright
+	// (design section 4.2-2). A deployment without an ACL leaves both empty
+	// (upstream shape; read-only instances keep their single-token form).
+	if p.Protected() && p.ClientACL != nil {
+		if req.Caller == "" {
+			return StartRequest{}, fmt.Errorf("no caller identity: the auth layer must resolve the bearer token to a caller row")
+		}
+		resolved, err := policy.CheckAccessLevel(req.Access, p.AccessCeiling, p.ACLCallerMax(req.Caller))
+		if err != nil {
+			return StartRequest{}, err
+		}
+		req.accessResolved = string(resolved)
+	}
 	if err := m.checkSchemaPolicy(&req); err != nil {
 		return StartRequest{}, err
 	}
@@ -980,6 +1013,8 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 		BootID:         readBootID(),
 		Timeout:        req.Timeout,
 		Decision:       req.decision,
+		Access:         req.accessResolved,
+		Caller:         req.Caller,
 	}
 	if req.IdempotencyKey != "" {
 		meta.RequestKey = requestKey(req)
@@ -1001,7 +1036,7 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 	// Stamp the ownership record before anything is spawned into the dir, so
 	// every job a protected instance ever reads has one. On failure the dir is
 	// removed: a protected instance never keeps a job it could not attribute.
-	if err := m.writeOwnership(dir); err != nil {
+	if err := m.writeOwnership(dir, req); err != nil {
 		_ = m.store.Remove(id)
 		m.releaseKey(key)
 		return Job{}, fmt.Errorf("record job ownership: %w", err)

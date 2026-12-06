@@ -25,7 +25,10 @@ func TestRequestKeyCoversEveryRequestField(t *testing.T) {
 	// sessionHandle is resolved control-plane routing state (path B injection),
 	// not a caller input: it never enters args or persisted meta and must not
 	// change the run's identity.
-	exempt := map[string]bool{"IdempotencyKey": true, "Priority": true, "sessionHandle": true}
+	// Access is the raw caller input; the key hashes the resolved level
+	// (accessResolved), the same shape keyModel uses for Model, so the raw
+	// flip is exempt and the resolved flip is asserted explicitly below.
+	exempt := map[string]bool{"IdempotencyKey": true, "Priority": true, "sessionHandle": true, "Access": true}
 	for f := range reflect.TypeFor[StartRequest]().Fields() {
 		if !f.IsExported() {
 			continue
@@ -54,6 +57,28 @@ func TestRequestKeyCoversEveryRequestField(t *testing.T) {
 		if !changed {
 			t.Errorf("changing %s did not change the key", f.Name)
 		}
+	}
+	// The resolved access level and the caller are the hashed identity pair
+	// (design section 4.4-1). The compat invariant is deployment-shaped: a
+	// deployment without an ACL never resolves access, so its keys stay
+	// byte-identical to pre-W1 keys for the same request; on an ACL
+	// deployment every key carries the resolved level and the caller, so a
+	// different caller or a different level is a different request. Removing
+	// Access or Caller from requestKeyFields turns one of these red.
+	rw := base
+	rw.accessResolved = "workspace-write"
+	if requestKey(rw) == key {
+		t.Error("a workspace-write-resolved request hashed the same as one without access")
+	}
+	ro := base
+	ro.accessResolved = "read-only"
+	if requestKey(ro) == key {
+		t.Error("a resolved read-only request hashed the same as an unresolved one under an ACL deployment")
+	}
+	rwCaller := rw
+	rwCaller.Caller = "pi-main"
+	if requestKey(rwCaller) == requestKey(rw) {
+		t.Error("the same access under two callers hashed the same")
 	}
 }
 

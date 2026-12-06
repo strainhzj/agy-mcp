@@ -64,6 +64,23 @@ func (a AccessLevel) rank() int {
 	return -1
 }
 
+// ACLCallerMax resolves one caller's maximum access level from the loaded
+// table. An unknown caller ranks below read-only: CheckAccessLevel refuses
+// the pair, which is the fail-closed direction (an unlisted caller must not
+// inherit any tier). A policy without a table reads as the read-only bound,
+// the v1 single-token shape.
+func (p Policy) ACLCallerMax(callerID string) AccessLevel {
+	if p.ClientACL == nil {
+		return AccessReadOnly
+	}
+	for _, row := range p.ClientACL.Callers {
+		if row.CallerID == callerID {
+			return row.MaxAccess
+		}
+	}
+	return ""
+}
+
 // CheckAccessLevel resolves one call's access against the two static bounds:
 // the deployment's ceiling (the manifest's access_ceiling) and the caller's
 // per-token maximum (the ACL row). The empty request resolves to the

@@ -27,6 +27,14 @@ type requestKeyFields struct {
 	ContinueLatest   bool          `json:"continue_latest,omitempty"`
 	JSONSchema       string        `json:"json_schema,omitempty"`
 	Timeout          time.Duration `json:"timeout,omitempty"`
+	// Access and Caller are the writable-instance identity fields (design
+	// section 4.4-1): both are empty on unprotected deployments and on a
+	// protected read-only instance without an ACL, so keys persisted before
+	// them are byte-identical to keys this build hashes for the same
+	// request. A retry whose resolved access differs is a different request,
+	// because the access level changes what the worker may do.
+	Access string `json:"access,omitempty"`
+	Caller string `json:"caller,omitempty"`
 }
 
 // requestKey identifies a normalized request for idempotency_key replays. It
@@ -78,6 +86,8 @@ func requestKey(req StartRequest) string {
 		ContinueLatest:   req.ContinueLatest,
 		JSONSchema:       req.JSONSchema,
 		Timeout:          req.Timeout,
+		Access:           req.accessResolved,
+		Caller:           req.Caller,
 	})
 	if err != nil {
 		return ""

@@ -2,5 +2,5 @@
 
 package supervisor
 
-func selfBootID() string                       { return "" }
-func selfStartTimeTicks() (uint64, bool)       { return 0, false }
+func selfBootID() string                 { return "" }
+func selfStartTimeTicks() (uint64, bool) { return 0, false }

@@ -88,3 +88,23 @@ func TestAuditIncompleteMarkerOnWriteFailure(t *testing.T) {
 		t.Fatalf("audit_incomplete marker absent after failed trail write: %v", err)
 	}
 }
+
+// TestCloseTerminalAuditFailureMarksIncomplete pins the terminal failure
+// half of the state machine: a failed capture leaves audit_complete false and
+// writes audit_incomplete, while the caller still proceeds to the sentinel.
+func TestCloseTerminalAuditFailureMarksIncomplete(t *testing.T) {
+	dir := t.TempDir()
+	trail := auditTrail{JobID: "j", Started: time.Now().UTC()}
+	meta := jobstore.Meta{ID: "j", ExportRoot: filepath.Join(dir, "missing-source"), GitPath: "/usr/bin/git"}
+	closeTerminalAudit(&trail, meta, dir)
+	if trail.AuditComplete {
+		t.Fatal("failed terminal capture closed a complete audit")
+	}
+	if _, err := os.Stat(filepath.Join(dir, jobstore.AuditIncompleteFile)); err != nil {
+		t.Fatalf("audit_incomplete marker absent: %v", err)
+	}
+	trail.write(dir)
+	if _, err := os.Stat(jobstore.AuditPath(dir)); err != nil {
+		t.Fatalf("incomplete trail was not persisted: %v", err)
+	}
+}

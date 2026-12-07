@@ -23,6 +23,10 @@ type auditTrail struct {
 	// supervisor that dies mid-run leaves no trail at all, which the
 	// manager's recovery records as audit_missing - the third audit state.
 	AuditComplete bool `json:"audit_complete"`
+	// BaselineReceipt and TerminalReceipt identify the trusted capture
+	// generations when the deployment enabled copy capture.
+	BaselineReceipt string `json:"baseline_receipt,omitempty"`
+	TerminalReceipt string `json:"terminal_receipt,omitempty"`
 }
 
 // phase appends one lifecycle phase.
@@ -53,4 +57,24 @@ func failSpawn(jobDir string, id string, err error) error {
 	a.write(jobDir)
 	_ = jobstore.WriteExitCodeDir(jobDir, jobstore.ExitSpawnFail)
 	return err
+}
+
+// closeTerminalAudit performs the terminal capture half of the audit state
+// machine. Capture failure marks the audit incomplete but never suppresses the
+// job's completion sentinel.
+func closeTerminalAudit(trail *auditTrail, meta jobstore.Meta, jobDir string) {
+	trail.phase("terminal")
+	if meta.ExportRoot == "" {
+		trail.AuditComplete = true
+		return
+	}
+	receipt, err := captureGeneration(meta, jobDir, "terminal")
+	if err != nil {
+		trail.phase("terminal_capture_failed")
+		_ = jobstore.WriteAuditIncompleteDir(jobDir)
+		return
+	}
+	trail.TerminalReceipt = receipt
+	trail.phase("terminal_captured")
+	trail.AuditComplete = true
 }

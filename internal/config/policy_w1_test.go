@@ -99,6 +99,7 @@ func w1EnvV2(t *testing.T) map[string]string {
 	env[EnvSnapshotFingerprint] = w1Fingerprint
 	env[EnvClientACL] = writeACLFile(t, w1ACLBody)
 	env[EnvWorkspaceMinFree] = "1073741824"
+	env[EnvGitBin] = "/usr/bin/git"
 	return env
 }
 
@@ -224,4 +225,20 @@ func TestResolveDeploymentRecordV2(t *testing.T) {
 			t.Fatalf("future contract = %v, want a contract refusal", err)
 		}
 	})
+}
+
+// TestResolveWriteInstanceRequiresGitBinary pins the trusted capture
+// prerequisite: a writable instance must name an absolute control-plane Git
+// binary, while a v1 read-only instance does not need one.
+func TestResolveWriteInstanceRequiresGitBinary(t *testing.T) {
+	env := w1EnvV2(t)
+	delete(env, EnvGitBin)
+	if _, err := resolveFor(t, env); err == nil || !strings.Contains(err.Error(), EnvGitBin) {
+		t.Fatalf("write instance without Git binary = %v, want refusal", err)
+	}
+	env = w1EnvV2(t)
+	env[EnvGitBin] = "relative/git"
+	if _, err := resolveFor(t, env); err == nil || !strings.Contains(err.Error(), "absolute") {
+		t.Fatalf("relative Git binary = %v, want refusal", err)
+	}
 }

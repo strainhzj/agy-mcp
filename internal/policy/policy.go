@@ -209,6 +209,10 @@ type Policy struct {
 	WorkspaceKind  WorkspaceKind
 	AccessCeiling  AccessLevel
 	WorkspaceEpoch string
+	// TrustedGitPath is the absolute control-plane Git binary used by the
+	// trusted export pipeline (AGY_MCP_GIT_BIN). It is required for writable
+	// instances and never enters the worker environment.
+	TrustedGitPath string
 	// ClientACL is the caller authorization table a protected instance loads
 	// when the deployment grants any access above read-only (design section
 	// 4.2-2). Nil means no ACL is configured, which a read-only instance

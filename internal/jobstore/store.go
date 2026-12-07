@@ -57,6 +57,10 @@ type Meta struct {
 	// the worker is released, refusing the job when the file changed after
 	// the admission vetted it. Empty when no hooks file existed at admission.
 	HooksSHA256 string `json:"hooks_sha256,omitempty"`
+	// ExportRoot and GitPath are control-plane coordinates for the trusted
+	// baseline/terminal capture. They are never forwarded to agy.
+	ExportRoot string `json:"export_root,omitempty"`
+	GitPath    string `json:"git_path,omitempty"`
 }
 
 // DecisionRecord is the audit trail of one model-selection decision (or its

@@ -386,6 +386,18 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 	// id observable while the run is still going (the init event carries it) and
 	// what turns an interrupted run into recoverable partial text.
 	//
+	// Trusted baseline capture (design section 4.4-5): after the workspace is
+	// locked and the holder is armed, but before any worker can run. The
+	// receipt is part of the audit trail; a failed baseline refuses the job.
+	if m.ExportRoot != "" {
+		receipt, captureErr := captureGeneration(m, jobDir, "baseline")
+		if captureErr != nil {
+			return failSpawn(jobDir, m.ID, captureErr)
+		}
+		trail.BaselineReceipt = receipt
+		trail.phase("baseline_captured")
+	}
+
 	// The atomic cgroup spawn (design section 4.4-2): write and ops jobs on a
 	// writable instance are born inside the job's delegated cgroup, so no
 	// window exists in which the worker runs outside the group it is accounted
@@ -661,8 +673,7 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 	// 4.4-5): the completion signal a manager polls is the last thing the job
 	// dir gains. A trail from a job that ran is complete; the spawn-failure
 	// path writes its own simplified trail (failSpawn).
-	trail.phase("terminal")
-	trail.AuditComplete = true
+	closeTerminalAudit(&trail, m, jobDir)
 	trail.write(jobDir)
 	return writeTerminalSentinel(jobDir, rawCode, rawWaitFailed, rawSignalTerm, externalStop, timedOut, cancelled)
 }

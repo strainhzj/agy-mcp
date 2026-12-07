@@ -74,6 +74,10 @@ const (
 	// manifest grants any access above read-only; until it is set, write and
 	// ops admissions refuse (fail-closed).
 	EnvWorkspaceMinFree = "AGY_MCP_WORKSPACE_MIN_FREE"
+	// EnvGitBin is the absolute trusted Git binary used by the export
+	// pipeline. It is required for writable instances; the worker never
+	// receives this control-plane path.
+	EnvGitBin = "AGY_MCP_GIT_BIN"
 	// EnvSyncWaitCap overrides the inline-wait ceiling for agy_run_sync and
 	// agy_wait. It lives here (not with its reader in mcptools) so the doctor
 	// can report how it resolved without an import cycle.
@@ -809,6 +813,13 @@ func loadProjectManifest(c *Config) error {
 	p.WorkspaceKind = m.WorkspaceKind
 	p.AccessCeiling = m.AccessCeiling
 	p.WorkspaceEpoch = m.WorkspaceEpoch
+	if p.AccessCeiling != policy.AccessReadOnly {
+		gitBin := os.Getenv(EnvGitBin)
+		if !filepath.IsAbs(gitBin) {
+			return fmt.Errorf("%s is required and must be an absolute path for a writable instance", EnvGitBin)
+		}
+		p.TrustedGitPath = gitBin
+	}
 	// The manifest's project identity is what the ownership records carry, so
 	// the resolved Config mirrors it rather than keeping a second spelling.
 	c.ProjectID = m.ProjectID

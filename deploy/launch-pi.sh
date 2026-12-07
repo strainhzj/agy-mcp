@@ -91,6 +91,44 @@ PI_SESSION_OUT_SIZE="${PI_SESSION_OUT_SIZE:-128MiB}"
 # script on hosts without systemd; unset keeps upstream behavior.
 PI_CGROUP="${PI_CGROUP:-}"
 
+# W1 writable workspace contract. The defaults are the v1 snapshot/read-only
+# shape, so an existing deployment generates byte-identical records and mounts.
+PI_WORKSPACE_KIND="${PI_WORKSPACE_KIND:-snapshot}"
+PI_ACCESS_CEILING="${PI_ACCESS_CEILING:-read-only}"
+PI_WORKSPACE_SRC="${PI_WORKSPACE_SRC:-}"
+PI_CLIENT_ACL="${PI_CLIENT_ACL:-}"
+PI_TOOLCHAIN_DIR="${PI_TOOLCHAIN_DIR:-}"
+PI_GOCACHE_SIZE="${PI_GOCACHE_SIZE:-512MiB}"
+PI_WORKSPACE_MIN_FREE="${PI_WORKSPACE_MIN_FREE:-1073741824}"
+PI_OPSD_SOCKET="${PI_OPSD_SOCKET:-}"
+case "$PI_WORKSPACE_KIND" in snapshot|copy|live) ;; *) die "PI_WORKSPACE_KIND must be snapshot, copy or live" ;; esac
+case "$PI_ACCESS_CEILING" in read-only|workspace-write|ops) ;; *) die "PI_ACCESS_CEILING must be read-only, workspace-write or ops" ;; esac
+if [ "$PI_WORKSPACE_KIND" = snapshot ] && [ "$PI_ACCESS_CEILING" != read-only ]; then
+    die "a snapshot workspace is always read-only"
+fi
+if [ "$PI_WORKSPACE_KIND" != snapshot ]; then
+    : "${PI_WORKSPACE_SRC:?set PI_WORKSPACE_SRC for a copy or live workspace}"
+    : "${PI_CLIENT_ACL:?set PI_CLIENT_ACL for a writable instance}"
+    : "${AGY_MCP_GIT_BIN:?set AGY_MCP_GIT_BIN to the absolute trusted Git binary}"
+    : "${AGY_MCP_OPS_ISSUED_FILE:?set AGY_MCP_OPS_ISSUED_FILE to the absolute monotonic marker path}"
+    case "$AGY_MCP_GIT_BIN" in /*) ;; *) die "AGY_MCP_GIT_BIN must be absolute" ;; esac
+    case "$AGY_MCP_OPS_ISSUED_FILE" in /*) ;; *) die "AGY_MCP_OPS_ISSUED_FILE must be absolute" ;; esac
+    [ "$AGY_MCP_OPS_ISSUED_FILE" = "$PI_CONTROL_DIR/interlock/ops-issued" ] || die "AGY_MCP_OPS_ISSUED_FILE must be $PI_CONTROL_DIR/interlock/ops-issued so the launcher can mount the same monotonic marker"
+    [ -x "$AGY_MCP_GIT_BIN" ] || die "trusted Git binary $AGY_MCP_GIT_BIN is not executable"
+    [ -f "$PI_CLIENT_ACL" ] || die "caller ACL $PI_CLIENT_ACL does not exist"
+    case "$PI_WORKSPACE_MIN_FREE" in ''|*[!0-9]*) die "PI_WORKSPACE_MIN_FREE must be a positive byte count" ;; esac
+    [ "$PI_WORKSPACE_MIN_FREE" -gt 0 ] || die "PI_WORKSPACE_MIN_FREE must be positive"
+    if [ -n "$PI_TOOLCHAIN_DIR" ]; then
+        case "$PI_TOOLCHAIN_DIR" in /*) ;; *) die "PI_TOOLCHAIN_DIR must be absolute" ;; esac
+        [ -d "$PI_TOOLCHAIN_DIR" ] || die "toolchain dir $PI_TOOLCHAIN_DIR does not exist"
+    fi
+    if [ "$PI_ACCESS_CEILING" = ops ]; then
+        : "${PI_OPSD_SOCKET:?set PI_OPSD_SOCKET for an ops-capable instance}"
+        case "$PI_OPSD_SOCKET" in /*) ;; *) die "PI_OPSD_SOCKET must be absolute" ;; esac
+        [ -S "$PI_OPSD_SOCKET" ] || die "opsd socket $PI_OPSD_SOCKET does not exist or is not a socket"
+    fi
+fi
+
 # Model-decision routing (agy-mcp AGY_MCP_MODEL_DECISION). off keeps upstream
 # behavior and exports no topology; suggest/enforce require the endpoint and a
 # bearer-token file, staged 0400 into the namespace for the server process
@@ -167,8 +205,14 @@ fi
 [ -x "$PI_AGY_BIN" ] || die "agy at $PI_AGY_BIN is not executable"
 [ -n "$PI_AGY_MCP_BIN" ] || die "agy-mcp not found on PATH; set PI_AGY_MCP_BIN to the server binary"
 [ -x "$PI_AGY_MCP_BIN" ] || die "agy-mcp at $PI_AGY_MCP_BIN is not executable"
-[ -d "$PI_SNAPSHOT_DIR" ] || die "snapshot dir $PI_SNAPSHOT_DIR does not exist"
-PI_SNAPSHOT_DIR=$(cd "$PI_SNAPSHOT_DIR" && pwd -P)
+if [ ! -d "$PI_SNAPSHOT_DIR" ]; then
+    [ "$PI_WORKSPACE_KIND" = copy ] || die "snapshot dir $PI_SNAPSHOT_DIR does not exist"
+fi
+if [ "$PI_WORKSPACE_KIND" = copy ] && [ ! -d "$PI_SNAPSHOT_DIR" ]; then
+    PI_SNAPSHOT_DIR="$(cd "$(dirname "$PI_SNAPSHOT_DIR")" && pwd -P)/$(basename "$PI_SNAPSHOT_DIR")"
+else
+    PI_SNAPSHOT_DIR=$(cd "$PI_SNAPSHOT_DIR" && pwd -P)
+fi
 case "$PI_LISTEN_ADDR" in
     127.0.0.1:*|localhost:*)
         die "PI_LISTEN_ADDR must name this instance's dedicated loopback address (for example 127.0.0.8:8765), never the shared 127.0.0.1 or localhost: the unit's egress allowlist can only isolate a dedicated address, and on a shared one the worker could reach every other host loopback service" ;;
@@ -190,6 +234,51 @@ if [ -n "$PI_CGROUP" ]; then
     [ -d "$PI_CGROUP" ] || die "PI_CGROUP $PI_CGROUP does not exist; run the root-side setup (deploy/setup-pi-local-root.sh) first"
     [ -w "$PI_CGROUP/cgroup.procs" ] || die "PI_CGROUP $PI_CGROUP is not writable by this user; the root-side setup must chown the subtree to the running user"
 fi
+# W1 preflight runs before any destructive workspace/staging change. The
+# snapshot/v1 path keeps its historical ordering; writable deployments refuse
+# here if nesting, source shape or path separation cannot be established.
+if [ "$PI_WORKSPACE_KIND" != snapshot ]; then
+    "$PI_BWRAP" --ro-bind / / /bin/true >/dev/null 2>&1 || die "nested bubblewrap test failed"
+    [ -d "$PI_WORKSPACE_SRC" ] || die "workspace source $PI_WORKSPACE_SRC does not exist"
+    PI_WORKSPACE_SRC=$(cd "$PI_WORKSPACE_SRC" && pwd -P)
+    [ "$PI_WORKSPACE_SRC" != "$PI_SNAPSHOT_DIR" ] || die "workspace source and served directory must differ"
+    case "$PI_SNAPSHOT_DIR/" in "$PI_WORKSPACE_SRC/"*) die "served directory must not be inside the workspace source" ;; esac
+    case "$PI_WORKSPACE_SRC/" in "$PI_SNAPSHOT_DIR/"*) die "workspace source must not be inside the served directory" ;; esac
+    if find "$PI_WORKSPACE_SRC" -type l -print -quit | grep -q .; then
+        die "writable workspace source contains symlinks; strip them in the deployment pipeline first"
+    fi
+    [ -f "$PI_WORKSPACE_SRC/.git/config" ] || die "writable workspace has no .git/config"
+    if grep -Eiq '^[[:space:]]*(hookspath|fsmonitor|include|partialclone|promisor|filter\.|credential)' "$PI_WORKSPACE_SRC/.git/config"; then
+        die "writable workspace Git config contains a forbidden executable or fetch key"
+    fi
+    if [ "$PI_WORKSPACE_KIND" = copy ]; then
+        copy_tmp="$PI_SNAPSHOT_DIR.new.$$"
+        rm -rf "$copy_tmp"
+        mkdir -p "$copy_tmp"
+        # --hard-dereference materializes source hard links as independent
+        # files; the postcondition rejects any link the archiver preserved.
+        copy_archive="$PI_SNAPSHOT_DIR.archive.$$"
+        rm -f "$copy_archive"
+        tar -C "$PI_WORKSPACE_SRC" --hard-dereference -cf "$copy_archive" . || { rm -rf "$copy_tmp"; die "workspace copy archive failed"; }
+        tar -C "$copy_tmp" -xf "$copy_archive" || { rm -f "$copy_archive"; rm -rf "$copy_tmp"; die "workspace copy extraction failed"; }
+        rm -f "$copy_archive"
+        if find "$copy_tmp" -type f -links +1 -print -quit | grep -q .; then
+            rm -rf "$copy_tmp"
+            die "copy workspace retained a hard link; refusing a write-through alias"
+        fi
+        if [ -d "$PI_SNAPSHOT_DIR" ]; then
+            mv "$PI_SNAPSHOT_DIR" "$PI_SNAPSHOT_DIR.old.$$"
+        fi
+        mv "$copy_tmp" "$PI_SNAPSHOT_DIR"
+        rm -rf "$PI_SNAPSHOT_DIR.old.$$"
+    else
+        PI_SNAPSHOT_DIR="$PI_WORKSPACE_SRC"
+        if find "$PI_SNAPSHOT_DIR" -type f -links +1 -print -quit | grep -q .; then
+            die "live workspace contains multiply-linked files; refusing a possible write-through alias"
+        fi
+    fi
+fi
+
 if [ -n "$PI_AGY_CONFIG_DIR" ]; then
     [ -d "$PI_AGY_CONFIG_DIR" ] || die "PI_AGY_CONFIG_DIR $PI_AGY_CONFIG_DIR does not exist"
     # The service identity is staged under the control dir so the outer
@@ -248,6 +337,23 @@ rm -f "$fp_err"
 [ -n "$PI_SNAPSHOT_FINGERPRINT" ] || die "cannot fingerprint the snapshot dir $PI_SNAPSHOT_DIR"
 PI_SNAPSHOT_FINGERPRINT="sha256:$PI_SNAPSHOT_FINGERPRINT"
 
+# W1 epoch: snapshot uses the content fingerprint; copy/live bind project,
+# kind, canonical served directory, ceiling and a persistent random nonce.
+if [ "$PI_WORKSPACE_KIND" = snapshot ]; then
+    PI_WORKSPACE_EPOCH="$PI_SNAPSHOT_FINGERPRINT"
+    PI_RECORD_CONTRACT=1
+else
+    epoch_nonce_file="$PI_CONTROL_DIR/workspace-epoch"
+    if [ ! -s "$epoch_nonce_file" ]; then
+        od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' > "$epoch_nonce_file" || true
+        [ -s "$epoch_nonce_file" ] || die "cannot generate workspace epoch nonce"
+        chmod 600 "$epoch_nonce_file"
+    fi
+    epoch_nonce=$(cat "$epoch_nonce_file")
+    PI_WORKSPACE_EPOCH="sha256:$(printf '%s' "$PI_PROJECT_ID|$PI_WORKSPACE_KIND|$PI_SNAPSHOT_DIR|$PI_ACCESS_CEILING|$epoch_nonce" | sha256sum | cut -d' ' -f1)"
+    PI_RECORD_CONTRACT=2
+fi
+
 # Nested namespaces: the worker view nests bwrap. MEASURED against this
 # host's bwrap build: nesting starts and one masked directory stays masked
 # (Phase 0 T5); refuse early if this build cannot nest at all. The worker's
@@ -282,6 +388,9 @@ PI_GEMINI_TMPFS_BYTES=$(size_bytes "$PI_GEMINI_TMPFS_SIZE") \
 PI_SESSION_OUT_BYTES=$(size_bytes "$PI_SESSION_OUT_SIZE") \
     || die "PI_SESSION_OUT_SIZE must be like 128MiB or a plain byte count"
 [ "$PI_SESSION_OUT_BYTES" -gt 0 ] || die "PI_SESSION_OUT_SIZE must be positive"
+PI_GOCACHE_BYTES=$(size_bytes "$PI_GOCACHE_SIZE") \
+    || die "PI_GOCACHE_SIZE must be like 512MiB or a plain byte count"
+[ "$PI_GOCACHE_BYTES" -gt 0 ] || die "PI_GOCACHE_SIZE must be positive"
 
 # The fixed neutral path the OUTER namespace binds the host snapshot at, and
 # what the project manifest names as its snapshot root. It is deliberately not
@@ -334,8 +443,14 @@ PI_INSTANCE_ID=$(cat "$instance_file")
 # atomically; an existing record for a different deployment aborts the launch
 # instead of being overwritten.
 record_tmp="$PI_STATE_DIR/.instance.json.tmp"
-printf '{"contract":1,"project_id":"%s","instance_id":"%s","snapshot_fingerprint":"%s"}\n' \
-    "$PI_PROJECT_ID" "$PI_INSTANCE_ID" "$PI_SNAPSHOT_FINGERPRINT" > "$record_tmp"
+if [ "$PI_RECORD_CONTRACT" = 1 ]; then
+    printf '{"contract":1,"project_id":"%s","instance_id":"%s","snapshot_fingerprint":"%s"}\n' \
+        "$PI_PROJECT_ID" "$PI_INSTANCE_ID" "$PI_SNAPSHOT_FINGERPRINT" > "$record_tmp"
+else
+    printf '{"contract":2,"project_id":"%s","instance_id":"%s","snapshot_fingerprint":"%s","workspace_kind":"%s","access_ceiling":"%s","workspace_epoch":"%s"}\n' \
+        "$PI_PROJECT_ID" "$PI_INSTANCE_ID" "$PI_SNAPSHOT_FINGERPRINT" \
+        "$PI_WORKSPACE_KIND" "$PI_ACCESS_CEILING" "$PI_WORKSPACE_EPOCH" > "$record_tmp"
+fi
 if [ -s "$PI_STATE_DIR/instance.json" ] && ! cmp -s "$record_tmp" "$PI_STATE_DIR/instance.json"; then
     die "state dir $PI_STATE_DIR holds a deployment record for another project, instance or snapshot; use a fresh state dir for a new deployment"
 fi
@@ -360,8 +475,14 @@ chmod 600 "$PI_STATE_DIR/instance.json"
 # path, used as the bind source and recorded for the operator.
 manifest_file="$PI_CONTROL_DIR/project-manifest.json"
 manifest_tmp="$manifest_file.tmp"
-printf '{"schema_version":1,"project_id":"%s","snapshot_root":"%s","snapshot_fingerprint":"%s","worker_mount":"/workspace","read_only":true}\n' \
-    "$PI_PROJECT_ID" "$PI_SNAPSHOT_MOUNT" "$PI_SNAPSHOT_FINGERPRINT" > "$manifest_tmp"
+if [ "$PI_WORKSPACE_KIND" = snapshot ]; then
+    printf '{"schema_version":1,"project_id":"%s","snapshot_root":"%s","snapshot_fingerprint":"%s","worker_mount":"/workspace","read_only":true}\n' \
+        "$PI_PROJECT_ID" "$PI_SNAPSHOT_MOUNT" "$PI_SNAPSHOT_FINGERPRINT" > "$manifest_tmp"
+else
+    printf '{"schema_version":2,"project_id":"%s","snapshot_root":"%s","snapshot_fingerprint":"%s","worker_mount":"/workspace","read_only":true,"workspace_kind":"%s","access_ceiling":"%s","workspace_epoch":"%s"}\n' \
+        "$PI_PROJECT_ID" "$PI_SNAPSHOT_MOUNT" "$PI_SNAPSHOT_FINGERPRINT" \
+        "$PI_WORKSPACE_KIND" "$PI_ACCESS_CEILING" "$PI_WORKSPACE_EPOCH" > "$manifest_tmp"
+fi
 if [ -s "$manifest_file" ] && ! cmp -s "$manifest_tmp" "$manifest_file"; then
     die "control dir $PI_CONTROL_DIR holds a manifest for another project or snapshot; use a fresh control dir for a new deployment"
 fi
@@ -391,6 +512,28 @@ mkdir -p "$stage/bin" "$stage/run-control"
 cp "$token_file" "$stage/run-control/token"
 chmod 400 "$stage/run-control/token"
 chmod 700 "$stage" "$stage/bin" "$stage/run-control"
+
+# W1 control-plane inputs: the caller ACL is staged read-only; hooks and Git
+# config/hooks are trusted deployment copies mounted over the writable tree.
+if [ "$PI_WORKSPACE_KIND" != snapshot ]; then
+    cp "$PI_CLIENT_ACL" "$stage/client-acl.json"
+    chmod 440 "$stage/client-acl.json"
+    mkdir -p "$stage/hooks" "$stage/git-hooks"
+    if [ -d "$PI_SNAPSHOT_DIR/.agents" ]; then
+        cp -a "$PI_SNAPSHOT_DIR/.agents/." "$stage/hooks/"
+    fi
+    [ -f "$PI_SNAPSHOT_DIR/.git/config" ] || die "writable workspace has no .git/config"
+    if grep -Eiq '^[[:space:]]*(hookspath|fsmonitor|include|partialclone|promisor|filter\.|credential)' "$PI_SNAPSHOT_DIR/.git/config"; then
+        die "writable workspace Git config contains a forbidden executable or fetch key"
+    fi
+    cp "$PI_SNAPSHOT_DIR/.git/config" "$stage/git-config"
+    chmod 440 "$stage/git-config"
+    if [ -d "$PI_SNAPSHOT_DIR/.git/hooks" ]; then
+        cp -a "$PI_SNAPSHOT_DIR/.git/hooks/." "$stage/git-hooks/"
+    fi
+    mkdir -p "$PI_CONTROL_DIR/interlock"
+    chmod 700 "$PI_CONTROL_DIR/interlock"
+fi
 
 # The project manifest rides into the namespace read-only, next to the token:
 # the server reads it at startup and nothing else may write it. It is staged
@@ -436,8 +579,15 @@ chmod 555 "$stage/bin/agy-mcp"
     printf '#!/bin/sh\n'
     printf '# Worker wrapper written by launch-pi.sh; do not edit in place.\n'
     printf 'set -eu\n'
+    printf 'access="${AGY_WORKER_ACCESS:-read-only}"\n'
+    printf 'case "$access" in read-only|workspace-write|ops) ;; *) exit 126 ;; esac\n'
+    printf 'root_flag="--ro-bind"\n'
+    printf 'if [ "$access" = workspace-write ] || [ "$access" = ops ]; then root_flag="--bind"; fi\n'
     printf 'export HOME=/home/worker\n'
     printf 'export PATH=/usr/local/bin:/usr/bin:/bin\n'
+    if [ "$PI_WORKSPACE_KIND" != snapshot ] && [ -n "$PI_TOOLCHAIN_DIR" ]; then
+        printf 'export PATH=/opt/go/bin:/usr/local/bin:/usr/bin:/bin\n'
+    fi
     printf "export LANG='%s'\n" "$PI_LANG"
     printf "export TZ='%s'\n" "$PI_TZ"
     if [ -n "$PI_PROXY_URL" ]; then
@@ -466,7 +616,22 @@ chmod 555 "$stage/bin/agy-mcp"
     # caller's --add-dir arguments speak. It is bound from the outer
     # namespace's snapshot mount, never from the host path, so nothing
     # inside the worker can name the host directory the snapshot came from.
-    printf '  --ro-bind /snapshot /workspace \\\n'
+    printf '  "$root_flag" /snapshot /workspace \\\n'
+    if [ "$PI_WORKSPACE_KIND" != snapshot ]; then
+        printf '  --ro-bind /stage/hooks /workspace/.agents \\\n'
+        printf '  --ro-bind /stage/git-config /workspace/.git/config \\\n'
+        printf '  --ro-bind /stage/git-hooks /workspace/.git/hooks \\\n'
+        printf '  --size %s --tmpfs /gocache \\\n' "$PI_GOCACHE_BYTES"
+        printf '  --setenv GOPROXY off \\\n'
+        printf '  --setenv GOSUMDB off \\\n'
+        printf '  --setenv GOTOOLCHAIN local \\\n'
+        printf '  --setenv PIP_NO_INDEX 1 \\\n'
+        printf '  --setenv NPM_CONFIG_OFFLINE true \\\n'
+        printf '  --setenv GOCACHE /gocache \\\n'
+    fi
+    if [ "$PI_WORKSPACE_KIND" != snapshot ] && [ -n "$PI_TOOLCHAIN_DIR" ]; then
+        printf '  --ro-bind %s /opt/go \\\n' "$PI_TOOLCHAIN_DIR"
+    fi
     if [ -n "$PI_AGY_CONFIG_DIR" ]; then
         # The service identity is the worker's own, but it never arrives as a
         # writable host mount: /seed is the READ-ONLY staged copy (bound by
@@ -522,12 +687,25 @@ chmod 555 "$stage/bin/agy-mcp"
         # the worker's environment (the capture code stashes the outbox path
         # in a shell variable first). Both stages also apply in the
         # no-identity branch below.
-        printf '  /bin/sh -c '\''cd "${AGY_WORKER_CWD:-/workspace}" 2>/dev/null || true; cp -a /seed/. /home/worker/.gemini/ 2>/dev/null || true; if [ -n "${AGY_SESSION_IN:-}" ] && [ -d "$AGY_SESSION_IN" ]; then cp -a "$AGY_SESSION_IN/." /home/worker/.gemini/ 2>/dev/null || true; fi; if [ -z "${AGY_SESSION_OUT:-}" ]; then unset AGY_WORKER_CWD AGY_SESSION_IN AGY_SESSION_OUT; exec /agy/agy "$@"; fi; SESSION_OUT_DIR=$AGY_SESSION_OUT; unset AGY_WORKER_CWD AGY_SESSION_IN AGY_SESSION_OUT; /agy/agy "$@"; rc=$?; mkdir -p "$SESSION_OUT_DIR/antigravity-cli/cache" 2>/dev/null; for d in brain conversations implicit; do cp -a "/home/worker/.gemini/antigravity-cli/$d" "$SESSION_OUT_DIR/antigravity-cli/" 2>/dev/null; done; cp -a "/home/worker/.gemini/antigravity-cli/jetbox_summaries_proto.pb" "$SESSION_OUT_DIR/antigravity-cli/jetbox_summaries_proto.pb" 2>/dev/null; cp -a "/home/worker/.gemini/antigravity-cli/cache/last_conversations.json" "$SESSION_OUT_DIR/antigravity-cli/cache/last_conversations.json" 2>/dev/null; exit $rc'\'' agy "$@"\n'
+        printf '  /bin/sh -c '\''unset AGY_WORKER_ACCESS; cd "${AGY_WORKER_CWD:-/workspace}" 2>/dev/null || true; cp -a /seed/. /home/worker/.gemini/ 2>/dev/null || true; if [ -n "${AGY_SESSION_IN:-}" ] && [ -d "$AGY_SESSION_IN" ]; then cp -a "$AGY_SESSION_IN/." /home/worker/.gemini/ 2>/dev/null || true; fi; if [ -z "${AGY_SESSION_OUT:-}" ]; then unset AGY_WORKER_CWD AGY_SESSION_IN AGY_SESSION_OUT; exec /agy/agy "$@"; fi; SESSION_OUT_DIR=$AGY_SESSION_OUT; unset AGY_WORKER_CWD AGY_SESSION_IN AGY_SESSION_OUT; /agy/agy "$@"; rc=$?; mkdir -p "$SESSION_OUT_DIR/antigravity-cli/cache" 2>/dev/null; for d in brain conversations implicit; do cp -a "/home/worker/.gemini/antigravity-cli/$d" "$SESSION_OUT_DIR/antigravity-cli/" 2>/dev/null; done; cp -a "/home/worker/.gemini/antigravity-cli/jetbox_summaries_proto.pb" "$SESSION_OUT_DIR/antigravity-cli/jetbox_summaries_proto.pb" 2>/dev/null; cp -a "/home/worker/.gemini/antigravity-cli/cache/last_conversations.json" "$SESSION_OUT_DIR/antigravity-cli/cache/last_conversations.json" 2>/dev/null; exit $rc'\'' agy "$@"\n'
     else
-        printf '  /bin/sh -c '\''cd "${AGY_WORKER_CWD:-/workspace}" 2>/dev/null || true; unset AGY_WORKER_CWD AGY_SESSION_IN AGY_SESSION_OUT; exec /agy/agy "$@"'\'' agy "$@"\n'
+        printf '  /bin/sh -c '\''unset AGY_WORKER_ACCESS; cd "${AGY_WORKER_CWD:-/workspace}" 2>/dev/null || true; unset AGY_WORKER_CWD AGY_SESSION_IN AGY_SESSION_OUT; exec /agy/agy "$@"'\'' agy "$@"\n'
     fi
 } > "$stage/bin/agy-wrapped"
 chmod 555 "$stage/bin/agy-wrapped"
+# Preserve the v1 wrapper byte-for-byte: the access selector exists only for
+# writable workspaces. Snapshot deployments keep the historical fixed RO bind
+# and do not consume an access variable.
+if [ "$PI_WORKSPACE_KIND" = snapshot ]; then
+    sed -i \
+        -e '/^access=/d' \
+        -e '/^case "$access"/d' \
+        -e '/^root_flag=/d' \
+        -e '/^if \[ "$access"/d' \
+        -e 's|"$root_flag" /snapshot|--ro-bind /snapshot|' \
+        -e 's/unset AGY_WORKER_ACCESS; //' \
+        "$stage/bin/agy-wrapped"
+fi
 
 # launch.sh: the control-plane entrypoint inside the outer namespace. It
 # reads the token from the mounted control file (never from an argv), runs
@@ -560,6 +738,15 @@ chmod 555 "$stage/bin/agy-wrapped"
     printf '# without ever holding the bearer token in its environment.\n'
     printf '/stage/bin/agy-wrapped --version >/dev/null\n'
     printf 'export AGY_MCP_PROFILE=pi\n'
+    if [ "$PI_WORKSPACE_KIND" != snapshot ]; then
+        printf 'export AGY_MCP_CLIENT_ACL=/stage/client-acl.json\n'
+        printf "export AGY_MCP_GIT_BIN='%s'\n" "$AGY_MCP_GIT_BIN"
+        printf 'export AGY_MCP_WORKSPACE_MIN_FREE=%s\n' "$PI_WORKSPACE_MIN_FREE"
+        printf 'export AGY_MCP_OPS_ISSUED_FILE=/control-interlock/ops-issued\n'
+        if [ "$PI_ACCESS_CEILING" = ops ]; then
+            printf 'export AGY_MCP_OPSD_SOCKET=/run/agy-ops/ctl.sock\n'
+        fi
+    fi
     printf "export AGY_MCP_PROJECT_ID='%s'\n" "$PI_PROJECT_ID"
     printf "export AGY_MCP_INSTANCE_ID='%s'\n" "$PI_INSTANCE_ID"
     printf 'export AGY_MCP_STATE_DIR=/state\n'
@@ -671,6 +858,14 @@ CG_BIND=""
 if [ -n "$PI_CGROUP" ]; then
     CG_BIND="--bind $PI_CGROUP /cgroup"
 fi
+INTERLOCK_BIND=""
+if [ "$PI_WORKSPACE_KIND" != snapshot ]; then
+    INTERLOCK_BIND="--bind $PI_CONTROL_DIR/interlock /control-interlock"
+fi
+OPSD_BIND=""
+if [ "$PI_ACCESS_CEILING" = ops ]; then
+    OPSD_BIND="--ro-bind $PI_OPSD_SOCKET /run/agy-ops/ctl.sock"
+fi
 
 # The snapshot is bound at the neutral path the project manifest names as
 # its snapshot root, NOT at /workspace: the control plane runs in the host
@@ -704,6 +899,8 @@ exec "$PI_BWRAP" \
     --ro-bind-try "$PI_CONTROL_DIR/gemini" /seed \
     --bind "$PI_STATE_DIR/sessions-live" /sesslive \
     $CG_BIND \
+    $INTERLOCK_BIND \
+    $OPSD_BIND \
     --die-with-parent \
     --new-session \
     -- \

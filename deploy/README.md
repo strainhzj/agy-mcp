@@ -309,3 +309,24 @@ Rules: the bridge must not bypass bearer auth (it cannot: it forwards the
 stream, and the server rejects unauthenticated calls), must not log the
 `Authorization` header, and the client-side allowlist gets exactly this
 address and port, not the host's whole loopback.
+
+## W1 writable workspaces
+
+`launch-pi.sh` keeps the v1 snapshot/read-only defaults. Set
+`PI_WORKSPACE_KIND=copy` to materialize `PI_WORKSPACE_SRC` into
+`PI_SNAPSHOT_DIR` with hard links dereferenced, then serve a manifest-v2 /
+contract-2 instance. `live` is reserved for W2 and requires the same source
+shape checks. Writable instances require a caller ACL, an absolute trusted Git
+binary, a positive free-space threshold and the monotonic ops-issued marker at
+`$PI_CONTROL_DIR/interlock/ops-issued`. The marker directory is mounted only
+into the control plane; the worker never sees it.
+
+The generated worker wrapper selects a read-only or read-write root from the
+resolved per-job access. Git config, hooks and `.agents` are always overlaid
+from read-only staged copies. Write workers receive a size-bounded `GOCACHE`
+and offline dependency settings. `PI_TOOLCHAIN_DIR` optionally mounts a
+read-only toolchain at `/opt/go`.
+
+The W1 minimal `agy-opsd` runs separately with an owner-only JSON config. Its
+ctl socket is mounted only into the control plane for ops-capable instances.
+W3 adds the systemd action whitelist and script execution domain.

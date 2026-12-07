@@ -363,6 +363,11 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 	if protectedJob {
 		cmd.Env = config.SanitizeEnvStrict(os.Environ())
 	}
+	if protectedJob && m.Access != "" {
+		// Wrapper-only consumer: it selects the root RO/RW bind and unsets
+		// this variable before agy execs.
+		cmd.Env = append(cmd.Env, "AGY_WORKER_ACCESS="+m.Access)
+	}
 	if workerCwdMissing {
 		// Appended after the sanitizer on purpose: the worker-view cwd is the one
 		// control-plane spelling the wrapper must receive, and the generated

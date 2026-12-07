@@ -17,7 +17,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 )
 
 const (
@@ -52,7 +51,6 @@ type ManifestEntry struct {
 // WorktreeManifest is the raw worktree fact source.
 type WorktreeManifest struct {
 	Version          int             `json:"version"`
-	CreatedAt        time.Time       `json:"created_at"`
 	Entries          []ManifestEntry `json:"entries"`
 	StrippedSymlinks []string        `json:"stripped_symlinks,omitempty"`
 }
@@ -86,7 +84,7 @@ func ExportWorktree(sourceRoot, tarPath, manifestPath string, opts WorktreeOptio
 	}
 	defer func() { _ = tarFile.Close(); _ = os.Remove(tarTmp); _ = os.Remove(manifestTmp) }()
 	tw := tar.NewWriter(tarFile)
-	manifest := WorktreeManifest{Version: worktreeSchemaVersion, CreatedAt: time.Now().UTC()}
+	manifest := WorktreeManifest{Version: worktreeSchemaVersion}
 	stats := walkStats{}
 	if err := walkWorktree(root, "", tw, &manifest, opts, &stats); err != nil {
 		return empty, err

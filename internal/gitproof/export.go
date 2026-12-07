@@ -62,7 +62,7 @@ func ReadSourceRefs(sourceGitDir string) (RefSnapshot, error) {
 		}
 	}
 	packed := filepath.Join(sourceGitDir, "packed-refs")
-	if info, err := os.Stat(packed); err == nil {
+	if info, err := os.Lstat(packed); err == nil {
 		if !info.Mode().IsRegular() || info.Size() > 64<<20 {
 			return RefSnapshot{}, fmt.Errorf("packed-refs is not a bounded regular file")
 		}

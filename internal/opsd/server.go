@@ -27,6 +27,7 @@ type Config struct {
 	HistoryDir      string
 	OpsIssuedMarker string
 	DomainEmpty     func() (bool, error)
+	JobDomainEmpty  func(string) (bool, error)
 }
 
 // Server exposes ctl.sock to the outer control plane and one Unix socket per
@@ -46,8 +47,8 @@ type jobSocket struct {
 
 // NewServer opens the authoritative ledger and prepares the service.
 func NewServer(cfg Config) (*Server, error) {
-	if cfg.DomainEmpty == nil {
-		return nil, fmt.Errorf("domain-empty checker is required")
+	if cfg.DomainEmpty == nil || cfg.JobDomainEmpty == nil {
+		return nil, fmt.Errorf("instance and per-job domain-empty checkers are required")
 	}
 	if !filepath.IsAbs(cfg.ControlSocket) || !filepath.IsAbs(cfg.JobSocketDir) {
 		return nil, fmt.Errorf("socket paths must be absolute")
@@ -153,7 +154,7 @@ func (s *Server) controlHandler() http.Handler {
 			return
 		}
 		s.closeJobSocket(in.JobID)
-		drain, err := s.ledger.DrainTerminal(r.Context(), in.JobID, s.cfg.DomainEmpty)
+		drain, err := s.ledger.DrainTerminal(r.Context(), in.JobID, func() (bool, error) { return s.cfg.JobDomainEmpty(in.JobID) })
 		if err != nil {
 			writeError(w, err)
 			return
@@ -256,7 +257,7 @@ func (s *Server) jobHandler(jobID string) http.Handler {
 			return
 		}
 		s.closeJobListener(jobID)
-		drain, err := s.ledger.DrainTerminal(r.Context(), jobID, s.cfg.DomainEmpty)
+		drain, err := s.ledger.DrainTerminal(r.Context(), jobID, func() (bool, error) { return s.cfg.JobDomainEmpty(jobID) })
 		if err != nil {
 			writeError(w, err)
 			return

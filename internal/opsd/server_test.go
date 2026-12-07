@@ -49,7 +49,7 @@ func startTestServer(t *testing.T) (*Server, string, string, *http.Client, conte
 	control := filepath.Join(dir, "ctl.sock")
 	jobs := filepath.Join(dir, "jobs")
 	secret := []byte(strings.Repeat("k", 32))
-	s, err := NewServer(Config{InstanceID: "instance-a", LedgerDir: filepath.Join(dir, "ledger"), Secret: secret, ControlSocket: control, JobSocketDir: jobs, HistoryDir: filepath.Join(dir, "history"), OpsIssuedMarker: filepath.Join(dir, "ops-issued"), DomainEmpty: func() (bool, error) { return true, nil }})
+	s, err := NewServer(Config{InstanceID: "instance-a", LedgerDir: filepath.Join(dir, "ledger"), Secret: secret, ControlSocket: control, JobSocketDir: jobs, HistoryDir: filepath.Join(dir, "history"), OpsIssuedMarker: filepath.Join(dir, "ops-issued"), DomainEmpty: func() (bool, error) { return true, nil }, JobDomainEmpty: func(string) (bool, error) { return true, nil }})
 	if err != nil {
 		t.Fatal(err)
 	}

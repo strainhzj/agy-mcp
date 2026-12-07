@@ -3,9 +3,11 @@
 package supervisor
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/tphakala/agy-mcp/v2/internal/config"
 	"github.com/tphakala/agy-mcp/v2/internal/jobstore"
+	"github.com/tphakala/agy-mcp/v2/internal/opsd"
 	"github.com/tphakala/agy-mcp/v2/internal/policy"
 	"github.com/tphakala/agy-mcp/v2/internal/proc"
 	"github.com/tphakala/agy-mcp/v2/internal/wslock"
@@ -242,6 +245,24 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 	if err != nil {
 		return err
 	}
+	// Every exit path closes an ops job's protocol, including setup/spawn
+	// failures before a worker group exists (the daemon treats a missing group
+	// as empty). Normal terminal drain marks this done explicitly.
+	opsTerminalDone := false
+	if m.OpsdSocket != "" {
+		defer func() {
+			if opsTerminalDone {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, err := opsd.NewClient(m.OpsdSocket).TerminalJob(ctx, m.ID)
+			cancel()
+			if err != nil {
+				log.Printf("job %s: deferred ops terminal drain: %v", m.ID, err)
+			}
+		}()
+	}
+
 	// The baseline audit trail (design section 4.4-5): phases accumulate and
 	// the trail is rewritten at each close point, always before the exit
 	// sentinel - the completion signal a manager polls must be the last thing
@@ -678,6 +699,22 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 	// 4.4-5): the completion signal a manager polls is the last thing the job
 	// dir gains. A trail from a job that ran is complete; the spawn-failure
 	// path writes its own simplified trail (failSpawn).
+	if m.OpsdSocket != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		drain, opsErr := opsd.NewClient(m.OpsdSocket).TerminalJob(ctx, m.ID)
+		cancel()
+		if opsErr != nil {
+			trail.phase("ops_terminal_failed")
+			_ = jobstore.WriteAuditIncompleteDir(jobDir)
+		} else {
+			opsTerminalDone = true
+			trail.OpsUnresolved = drain.Unresolved
+			if len(drain.Unresolved) != 0 {
+				trail.phase("gateway_unresolved")
+				_ = jobstore.WriteAuditIncompleteDir(jobDir)
+			}
+		}
+	}
 	closeTerminalAudit(&trail, m, jobDir)
 	trail.write(jobDir)
 	return writeTerminalSentinel(jobDir, rawCode, rawWaitFailed, rawSignalTerm, externalStop, timedOut, cancelled)

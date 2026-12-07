@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/tphakala/agy-mcp/v2/internal/opsd"
@@ -38,6 +39,9 @@ func opsdMain(args []string, stdout, stderr io.Writer) int {
 		ControlSocket: cfg.ControlSocket, JobSocketDir: cfg.JobSocketDir,
 		HistoryDir:  cfg.HistoryDir,
 		DomainEmpty: func() (bool, error) { return opsd.CgroupDomainEmpty(cfg.DomainCgroup) },
+		JobDomainEmpty: func(jobID string) (bool, error) {
+			return opsd.CgroupDomainEmpty(filepath.Join(cfg.DomainCgroup, jobID))
+		},
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "opsd: %v\n", err)

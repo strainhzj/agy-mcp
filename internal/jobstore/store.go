@@ -61,6 +61,9 @@ type Meta struct {
 	// baseline/terminal capture. They are never forwarded to agy.
 	ExportRoot string `json:"export_root,omitempty"`
 	GitPath    string `json:"git_path,omitempty"`
+	// OpsdSocket is the control-plane ctl endpoint for ops-job registration
+	// and terminal drain. It never reaches the worker.
+	OpsdSocket string `json:"opsd_socket,omitempty"`
 }
 
 // DecisionRecord is the audit trail of one model-selection decision (or its

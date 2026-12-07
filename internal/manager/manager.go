@@ -23,6 +23,7 @@ import (
 	"github.com/tphakala/agy-mcp/v2/internal/config"
 	"github.com/tphakala/agy-mcp/v2/internal/decision"
 	"github.com/tphakala/agy-mcp/v2/internal/jobstore"
+	"github.com/tphakala/agy-mcp/v2/internal/opsd"
 	"github.com/tphakala/agy-mcp/v2/internal/policy"
 	"github.com/tphakala/agy-mcp/v2/internal/proc"
 )
@@ -189,6 +190,7 @@ type StartRequest struct {
 	hooksSHA   string
 	exportRoot string
 	gitPath    string
+	opsdSocket string
 
 	// accessResolved is the access level normalize resolved for this request
 	// (empty before normalize and on unprotected deployments, where the
@@ -926,6 +928,9 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 		if req.accessResolved == string(policy.AccessWorkspaceWrite) || req.accessResolved == string(policy.AccessOps) {
 			req.exportRoot = p.SnapshotRoot
 			req.gitPath = p.TrustedGitPath
+			if req.accessResolved == string(policy.AccessOps) {
+				req.opsdSocket = p.OpsdSocket
+			}
 		}
 	}
 
@@ -1048,6 +1053,7 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 		HooksSHA256:    req.hooksSHA,
 		ExportRoot:     req.exportRoot,
 		GitPath:        req.gitPath,
+		OpsdSocket:     req.opsdSocket,
 	}
 	if req.IdempotencyKey != "" {
 		meta.RequestKey = requestKey(req)
@@ -1075,6 +1081,19 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 		return Job{}, fmt.Errorf("record job ownership: %w", err)
 	}
 
+	// Ops jobs are registered in the authoritative ledger before a supervisor
+	// can start. A refused registration leaves no job directory behind.
+	if req.opsdSocket != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		err := opsd.NewClient(req.opsdSocket).EnsureJob(ctx, id)
+		cancel()
+		if err != nil {
+			_ = m.store.Remove(id)
+			m.releaseKey(key)
+			return Job{}, fmt.Errorf("register ops job: %w", err)
+		}
+	}
+
 	// Path B session channels (managed-only): every job gets a capture outbox,
 	// and a continuation also gets its handle's stored subset staged into the
 	// sessions-live channel before the worker spawns. Both stages fail the
@@ -1083,6 +1102,11 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 	// and a first turn without a capture leaves its handle nothing to inject.
 	sessionOut, sessionIn, err := m.openSessionChannels(id, req.sessionHandle)
 	if err != nil {
+		if req.opsdSocket != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_, _ = opsd.NewClient(req.opsdSocket).TerminalJob(ctx, id)
+			cancel()
+		}
 		_ = m.store.Remove(id)
 		m.removeContinuationState(id)
 		m.releaseKey(key)
@@ -1574,6 +1598,21 @@ func (m *Manager) restoreEvaluate(l loadedJob) {
 		return // already finished; nothing to hold
 	}
 	if !m.processAlive(l.meta) {
+		// An ops supervisor that died before terminal drain is reconciled by
+		// ctl using the daemon's per-job cgroup checker. UNRESOLVED remains
+		// explicit in the audit and the manager interlock.
+		if l.meta.OpsdSocket != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			drain, opsErr := opsd.NewClient(l.meta.OpsdSocket).TerminalJob(ctx, l.id)
+			cancel()
+			if opsErr != nil {
+				log.Printf("restore ops job %s: terminal drain: %v", l.id, opsErr)
+			} else if len(drain.Unresolved) != 0 {
+				if dir, derr := m.store.Dir(l.id); derr == nil {
+					_ = jobstore.WriteAuditIncompleteDir(dir)
+				}
+			}
+		}
 		// audit_missing 补写 (design section 4.4-5): a dead supervisor with no
 		// completion sentinel and no audit trail died before closing its
 		// audit - record the third audit state explicitly instead of leaving

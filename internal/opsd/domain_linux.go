@@ -12,6 +12,12 @@ import (
 // cgroup v2 interface has no populated field on this host (MEASURED, W0-8), so
 // cgroup.procs is the authoritative emptiness signal.
 func CgroupDomainEmpty(root string) (bool, error) {
+	if _, err := os.Stat(root); err != nil {
+		if os.IsNotExist(err) {
+			return true, nil // no worker group was ever created
+		}
+		return false, err
+	}
 	empty := true
 	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {

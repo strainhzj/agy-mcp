@@ -25,8 +25,9 @@ type auditTrail struct {
 	AuditComplete bool `json:"audit_complete"`
 	// BaselineReceipt and TerminalReceipt identify the trusted capture
 	// generations when the deployment enabled copy capture.
-	BaselineReceipt string `json:"baseline_receipt,omitempty"`
-	TerminalReceipt string `json:"terminal_receipt,omitempty"`
+	BaselineReceipt string   `json:"baseline_receipt,omitempty"`
+	TerminalReceipt string   `json:"terminal_receipt,omitempty"`
+	OpsUnresolved   []string `json:"ops_unresolved,omitempty"`
 }
 
 // phase appends one lifecycle phase.

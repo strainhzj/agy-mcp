@@ -264,6 +264,9 @@ func (w *probeOutput) String() string { return w.buf.String() }
 // text rows, so the ids and labels come from a typed field instead of a guessed
 // column.
 func (m *Manager) ListModels(ctx context.Context) ([]Model, error) {
+	if err := m.CheckInterlock(); err != nil {
+		return []Model{}, err
+	}
 	out, err := m.runJSONListing(ctx, "models", "", nil, listModelsTimeout, listModelsKillGrace)
 	if err != nil {
 		return nil, err

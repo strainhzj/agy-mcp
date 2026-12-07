@@ -213,6 +213,10 @@ type Policy struct {
 	// trusted export pipeline (AGY_MCP_GIT_BIN). It is required for writable
 	// instances and never enters the worker environment.
 	TrustedGitPath string
+	// OpsIssuedFile is the monotonic operations marker; OpsdSocket is the
+	// ctl endpoint used to reconcile it and detect unresolved domains.
+	OpsIssuedFile string
+	OpsdSocket    string
 	// ClientACL is the caller authorization table a protected instance loads
 	// when the deployment grants any access above read-only (design section
 	// 4.2-2). Nil means no ACL is configured, which a read-only instance

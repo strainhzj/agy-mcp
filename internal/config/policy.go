@@ -78,6 +78,10 @@ const (
 	// pipeline. It is required for writable instances; the worker never
 	// receives this control-plane path.
 	EnvGitBin = "AGY_MCP_GIT_BIN"
+	// EnvOpsIssuedFile is the monotonic manager-visible operations marker.
+	EnvOpsIssuedFile = "AGY_MCP_OPS_ISSUED_FILE"
+	// EnvOpsdSocket is the ctl Unix socket for the minimal ops daemon.
+	EnvOpsdSocket = "AGY_MCP_OPSD_SOCKET"
 	// EnvSyncWaitCap overrides the inline-wait ceiling for agy_run_sync and
 	// agy_wait. It lives here (not with its reader in mcptools) so the doctor
 	// can report how it resolved without an import cycle.
@@ -819,6 +823,18 @@ func loadProjectManifest(c *Config) error {
 			return fmt.Errorf("%s is required and must be an absolute path for a writable instance", EnvGitBin)
 		}
 		p.TrustedGitPath = gitBin
+		marker := os.Getenv(EnvOpsIssuedFile)
+		if !filepath.IsAbs(marker) {
+			return fmt.Errorf("%s is required and must be absolute for a writable instance", EnvOpsIssuedFile)
+		}
+		p.OpsIssuedFile = marker
+	}
+	if m.AccessCeiling == policy.AccessOps {
+		socket := os.Getenv(EnvOpsdSocket)
+		if !filepath.IsAbs(socket) {
+			return fmt.Errorf("%s is required and must be absolute for an ops-capable instance", EnvOpsdSocket)
+		}
+		p.OpsdSocket = socket
 	}
 	// The manifest's project identity is what the ownership records carry, so
 	// the resolved Config mirrors it rather than keeping a second spelling.

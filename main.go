@@ -31,6 +31,10 @@ func main() {
 	// below, which are surfaced to callers rather than logged.
 	log.SetPrefix("agy-mcp: ")
 
+	if len(os.Args) >= 2 && os.Args[1] == "opsd" {
+		os.Exit(opsdMain(os.Args[2:], os.Stdout, os.Stderr))
+	}
+
 	if len(os.Args) >= 2 && os.Args[1] == "run-job" {
 		if len(os.Args) != 3 {
 			fmt.Fprintln(os.Stderr, "usage: agy-mcp run-job <jobDir>")
@@ -100,6 +104,9 @@ func serve() error {
 		log.Print("agy not found on PATH: the server will serve tool discovery, but agy_run, agy_run_sync, agy_usage, list_models, and list_agents fail until agy is installed or AGY_MCP_AGY_PATH is set")
 	}
 	mgr := manager.New(cfg)
+	if err := mgr.CheckInterlock(); err != nil {
+		return fmt.Errorf("operations interlock: %w", err)
+	}
 	// Run startup garbage collection and concurrency-gate restoration in one
 	// job-store scan (RestoreAndCollect), instead of two back-to-back scans that
 	// each opened every meta.json and exit_code. It fails closed: serving with an

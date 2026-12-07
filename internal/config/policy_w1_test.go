@@ -100,6 +100,10 @@ func w1EnvV2(t *testing.T) map[string]string {
 	env[EnvClientACL] = writeACLFile(t, w1ACLBody)
 	env[EnvWorkspaceMinFree] = "1073741824"
 	env[EnvGitBin] = "/usr/bin/git"
+	env[EnvOpsIssuedFile] = filepath.Join(dir(t), "ops-issued")
+	if err := os.WriteFile(env[EnvOpsIssuedFile], []byte("false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	return env
 }
 

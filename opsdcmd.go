@@ -1,0 +1,54 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/tphakala/agy-mcp/v2/internal/opsd"
+)
+
+func opsdMain(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("opsd", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	configPath := flags.String("config", "", "path to the owner-only opsd JSON configuration")
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	if *configPath == "" {
+		fmt.Fprintln(stderr, "usage: agy-mcp opsd -config <path>")
+		return 2
+	}
+	cfg, err := opsd.LoadFileConfig(*configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "opsd config: %v\n", err)
+		return 1
+	}
+	secret, err := cfg.Secret()
+	if err != nil {
+		fmt.Fprintf(stderr, "opsd secret: %v\n", err)
+		return 1
+	}
+	server, err := opsd.NewServer(opsd.Config{
+		InstanceID: cfg.InstanceID, LedgerDir: cfg.LedgerDir, Secret: secret,
+		ControlSocket: cfg.ControlSocket, JobSocketDir: cfg.JobSocketDir,
+		HistoryDir:  cfg.HistoryDir,
+		DomainEmpty: func() (bool, error) { return opsd.CgroupDomainEmpty(cfg.DomainCgroup) },
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "opsd: %v\n", err)
+		return 1
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := server.Start(ctx); err != nil {
+		fmt.Fprintf(stderr, "opsd: %v\n", err)
+		return 1
+	}
+	fmt.Fprintln(stdout, "opsd stopped")
+	return 0
+}

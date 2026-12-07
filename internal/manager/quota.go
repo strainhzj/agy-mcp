@@ -402,6 +402,9 @@ func (m *Manager) awaitFlight(ctx context.Context, f *quotaFlight) (QuotaSnapsho
 // 10s), probing agy when the cache cannot answer. Concurrent callers share one
 // probe, and a failed probe is remembered for 30s.
 func (m *Manager) Usage(ctx context.Context, maxAge time.Duration) (QuotaSnapshot, error) {
+	if err := m.CheckInterlock(); err != nil {
+		return QuotaSnapshot{}, err
+	}
 	if maxAge == 0 {
 		maxAge = usageDefaultMaxAge
 	}

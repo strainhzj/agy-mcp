@@ -886,6 +886,9 @@ func (m *Manager) claimIdempotency(req StartRequest, args []string, skipPermissi
 
 // StartJob persists meta and spawns the detached supervisor.
 func (m *Manager) StartJob(req StartRequest) (Job, error) {
+	if err := m.CheckInterlock(); err != nil {
+		return Job{}, err
+	}
 	// conversation_id and continue_latest are mutually exclusive: continue_latest
 	// resolves to a conversation id that would otherwise silently overwrite the
 	// explicit one, and the precedence even flips depending on whether the cache

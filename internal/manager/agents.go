@@ -41,6 +41,9 @@ const (
 // against agy 1.4.6). Issue
 // #203.
 func (m *Manager) ListAgents(ctx context.Context, cwd string) ([]string, error) {
+	if err := m.CheckInterlock(); err != nil {
+		return []string{}, err
+	}
 	p := m.cfg.Policy
 	if p.DisableAgentSelection {
 		// The empty answer is the contract here: agent selection is off, so

@@ -176,7 +176,7 @@ for _ in $(seq 1 60); do
         -H 'Content-Type: application/json' \
         -H 'Accept: application/json, text/event-stream' \
         -H 'Connection: close' \
-        -d '{"jsonrpc":"2","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"w1-generation","version":"1"}}}' 2>/dev/null || true)
+        -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"w1-generation","version":"1"}}}' 2>/dev/null || true)
     [ "$HTTP" = 200 ] && break
     sleep 1
 done

@@ -737,11 +737,11 @@ fi
 '
         printf '# itself is bounded and egress-scoped like every later job.
 '
-        if [ "$PI_WORKSPACE_KIND" = snapshot ]; then
-            printf 'echo "$$" > /cgroup/cgroup.procs\n'
-        else
-            printf 'echo "$$" > /cgroup/control/cgroup.procs\n'
-        fi
+        # The supervisor spawns job groups as children of this cgroup.
+        # Enrolling in control/ would make jobs/ a sibling, which the kernel
+        # rejects for CLONE_INTO_CGROUP; keep the supervisor at the delegated
+        # unit root and use control/ only as a reserved layout directory.
+        printf 'echo "$$" > /cgroup/cgroup.procs\n'
     fi
     printf '# Cold start: the worker path (wrapper, inner namespace, pinned agy) must\n'
     printf '# answer before the service opens its port. This runs BEFORE any\n'

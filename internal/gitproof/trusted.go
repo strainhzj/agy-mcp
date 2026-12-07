@@ -212,7 +212,22 @@ func (t *TrustedGit) VerifyOID(oid string) ([]byte, error) {
 	if !oidPattern.MatchString(oid) {
 		return nil, fmt.Errorf("invalid object id")
 	}
-	return t.runOutput(nil, "rev-parse", "--verify", oid)
+	out, err := t.runOutput(nil, "rev-parse", "--verify", oid)
+	if err != nil {
+		return nil, err
+	}
+	// rev-parse --verify validates the name syntax, not object existence.
+	// cat-file --batch-check is the authoritative existence/type probe; a
+	// missing object prints "<oid> missing" and exits successfully.
+	check, err := t.CatFileCheck(oid)
+	if err != nil {
+		return nil, err
+	}
+	fields := strings.Fields(string(check))
+	if len(fields) != 3 || fields[1] == "missing" {
+		return nil, fmt.Errorf("object %s is missing", oid)
+	}
+	return out, nil
 }
 
 // ForEachRef imports the reference snapshot using a NUL-safe format.
@@ -380,7 +395,7 @@ func validateMkTreeInput(b []byte) error {
 }
 
 func validMode(mode string) bool {
-	return mode == "100644" || mode == "100755" || mode == "120000" || mode == "160000"
+	return mode == "100644" || mode == "100755" || mode == "120000" || mode == "160000" || mode == "040000"
 }
 func validType(kind string) bool { return kind == "blob" || kind == "tree" || kind == "commit" }
 func isDir(path string) bool     { info, err := os.Stat(path); return err == nil && info.IsDir() }

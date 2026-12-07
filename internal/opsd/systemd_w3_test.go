@@ -182,3 +182,21 @@ func contains(values []string, want string) bool {
 	}
 	return false
 }
+
+func TestRejectUnsafeUnitPropertiesAcceptsSystemdDefaults(t *testing.T) {
+	// MEASURED defaults: a plain unit reports OnFailureJobMode=replacement and
+	// empty action properties. The whitelist must admit that shape or every
+	// real unit would be refused.
+	u := UnitInfo{Name: "real.service", OnFailureJobMode: "replacement"}
+	if err := rejectUnsafeUnitProperties(u); err != nil {
+		t.Fatalf("systemd default unit refused: %v", err)
+	}
+	u.OnSuccessJobMode = "fail"
+	if err := rejectUnsafeUnitProperties(u); err != nil {
+		t.Fatalf("fail job mode refused: %v", err)
+	}
+	u.OnFailureJobMode = "isolate"
+	if err := rejectUnsafeUnitProperties(u); err == nil {
+		t.Fatal("isolate job mode accepted")
+	}
+}

@@ -173,6 +173,10 @@ type UnitInfo struct {
 	// condition; the provider must set ConditionKnown for that distinction.
 	ConditionKnown bool
 	ConditionsMet  bool
+	// ActiveEnterTimestamp is the unit's last activation timestamp as systemd
+	// reports it. It identifies one activation across snapshots, which the
+	// real-host oracle uses to prove that a refused action touched nothing.
+	ActiveEnterTimestamp string
 }
 
 func (u UnitInfo) relation(r UnitRelation) []string {
@@ -437,11 +441,18 @@ func rejectUnsafeUnitProperties(u UnitInfo) error {
 			return fmt.Errorf("%w: %s=%q is outside the whitelist", ErrActionRejected, name, value)
 		}
 	}
+	// OnFailureJobMode/OnSuccessJobMode: the systemd default is
+	// "replacement" (MEASURED: systemctl show on a plain unit), and "replace"
+	// is the same queueing mode by spelling. "fail" is the strict mode. Any
+	// other mode (isolate, flush, ...) changes unrelated units on trigger and
+	// is refused.
 	for name, value := range map[string]string{
 		"OnFailureJobMode": u.OnFailureJobMode,
 		"OnSuccessJobMode": u.OnSuccessJobMode,
 	} {
-		if value != "" && value != "replace" && value != "fail" {
+		switch value {
+		case "", "replacement", "replace", "fail":
+		default:
 			return fmt.Errorf("%w: %s=%q is outside the whitelist", ErrActionRejected, name, value)
 		}
 	}
@@ -673,9 +684,14 @@ func parseSystemctlProperties(unit, raw string) UnitInfo {
 			if value == "yes" || value == "no" {
 				u.ConditionKnown, u.ConditionsMet = true, value == "yes"
 			}
-		case "ExecMainStartTimestamp", "ActiveEnterTimestamp":
+		case "ExecMainStartTimestamp":
 			if value != "" {
 				u.PassedActivating = true
+			}
+		case "ActiveEnterTimestamp":
+			if value != "" {
+				u.PassedActivating = true
+				u.ActiveEnterTimestamp = value
 			}
 		}
 	}

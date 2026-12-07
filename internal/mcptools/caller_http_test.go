@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tphakala/agy-mcp/v2/internal/config"
 	"github.com/tphakala/agy-mcp/v2/internal/manager"
@@ -18,7 +19,7 @@ import (
 func TestHTTPACLInitializeAndToolCall(t *testing.T) {
 	token := "integration-token"
 	sum := sha256.Sum256([]byte(token))
-	mgr := manager.New(config.Config{Policy: policy.Policy{
+	mgr := manager.New(config.Config{HTTPGuard: config.HTTPGuard{SessionTimeout: 30 * time.Minute, MaxSessions: 128, MaxInflight: 8, RatePerSec: 20}, Policy: policy.Policy{
 		Profile: policy.ProfilePi, RequireHTTPToken: true,
 		AllowedHosts: []string{"127.0.0.1"},
 		ClientACL:    &policy.ClientACL{SchemaVersion: 1, Callers: []policy.CallerACL{{CallerID: "pi-main", TokenSHA256: hex.EncodeToString(sum[:]), MaxAccess: policy.AccessOps}}},

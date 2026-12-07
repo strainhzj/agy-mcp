@@ -468,7 +468,15 @@ else
         chmod 600 "$epoch_nonce_file"
     fi
     epoch_nonce=$(cat "$epoch_nonce_file")
-    PI_WORKSPACE_EPOCH="sha256:$(printf '%s' "$PI_PROJECT_ID|$PI_WORKSPACE_KIND|$PI_SNAPSHOT_DIR|$PI_ACCESS_CEILING|$MOUNT_JSON|$epoch_nonce" | sha256sum | cut -d' ' -f1)"
+    # The epoch input keeps its pre-W2 spelling when no mounts are declared,
+    # so a mounts-less redeploy keeps the same generation value (the epoch
+    # names the workspace generation, and an algorithm change must not
+    # silently rotate every existing instance).
+    if [ "$MOUNT_JSON" = BEGIN ]; then
+        PI_WORKSPACE_EPOCH="sha256:$(printf '%s' "$PI_PROJECT_ID|$PI_WORKSPACE_KIND|$PI_SNAPSHOT_DIR|$PI_ACCESS_CEILING|$epoch_nonce" | sha256sum | cut -d' ' -f1)"
+    else
+        PI_WORKSPACE_EPOCH="sha256:$(printf '%s' "$PI_PROJECT_ID|$PI_WORKSPACE_KIND|$PI_SNAPSHOT_DIR|$PI_ACCESS_CEILING|$MOUNT_JSON|$epoch_nonce" | sha256sum | cut -d' ' -f1)"
+    fi
     PI_RECORD_CONTRACT=2
 fi
 

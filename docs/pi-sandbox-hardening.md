@@ -153,7 +153,8 @@ type Policy struct {
 type ModePolicy struct {
     DisableClientMode bool     // snapshot/read-only 强制 true; W1b writable profile 可设 false
     FixedMode         string   // 空 = 不向 agy 传 --mode; 非空须命中 AllowedModes 且经 §3 T1 实测
-    AllowedModes      []string // 固定模式白名单; W1b 客户端 mode 还需显式 opt-in
+    AllowedModes      []string // 仅固定模式白名单, 来源为 MeasuredFixedModes
+    ClientAllowedModes []string // W1b 客户端 mode 白名单, 来源为 AGY_MCP_ALLOWED_MODES
 }
 ```
 
@@ -230,7 +231,7 @@ type ModePolicy struct {
 | `AGY_MCP_SYNC_WAIT_CAP` | 上游默认 `90s` (非法值静默回落 `90s`) | `pi` 必填 (示例 `50s`), 非法值启动报错, 不静默回落 | 同步等待封顶; 仅 default profile 保留上游静默回落行为, `doctor` 回显生效值 (见 §4.4.6 与 §5.C) |
 | `AGY_MCP_DISABLE_MODE` | `false` | snapshot/read-only 强制 `true`; W1b writable 可设 `false` 且必须同时提供非空 `AGY_MCP_ALLOWED_MODES` | 在工具 Schema 移除 `mode` 并拒绝任何携带 `mode` 的请求; 放行时仅接受 whitelist 值 (见 §4.1 `ModePolicy` 与 §4.4) |
 | `AGY_MCP_ALLOWED_MODES` | (空) | 仅 W1b writable client-mode opt-in 使用; `AGY_MCP_DISABLE_MODE=false` 时必填且非空, snapshot/read-only 忽略 | 客户端 `mode` 的独立 whitelist; 不改变固定 `--mode` 的实测白名单 |
-| `AGY_MCP_FIXED_MODE` | (空, 不传 `--mode`) | `pi` 默认空 (可选) | 服务端固定模式; 非空值必须命中经 §3 T1 实测确认的静态白名单, 默认白名单为空; writable W1b 部署可通过 `AGY_MCP_ALLOWED_MODES` 提供已实测值 |
+| `AGY_MCP_FIXED_MODE` | (空, 不传 `--mode`) | `pi` 默认空 (可选) | 服务端固定模式; 非空值必须命中经 §3 T1 实测确认的静态白名单 `MeasuredFixedModes`, 默认白名单为空; `AGY_MCP_ALLOWED_MODES` 不会授权固定模式 |
 | `AGY_MCP_HTTP_ALLOWED_HOSTS` | 不设置 (沿用上游 localhost Host 检查) | `pi` 必填, 须包含已发布端点地址 (桥接 Host) 与本机监听地址 | 允许的 HTTP Host 头白名单, 防 DNS rebinding 与跨端点滥用; 未命中返回 `403` |
 
 > 关键修复: 当 `AGY_MCP_MAX_TIMEOUT` 小于默认 `DefaultTimeout` (`30m`) 时, `config.Resolve()` 自动将 `c.DefaultTimeout = c.Policy.MaxTimeout`, 防止省略 `timeout` 的正常请求因回落到 `30m` 而被 `MaxTimeout=20m` 误拒。
@@ -254,7 +255,7 @@ type ModePolicy struct {
    - **执行选项校验与强制覆盖**:
      - 若 `Policy.ForceSandbox`, 强制置 `req.Sandbox = true`。
      - 在 `DefaultModel` 回落与 `modelID()` 归一之后校验 `req.Model`; 校验 `req.Agent`; 在 `DefaultTimeout` 回落之后校验 `req.Timeout <= Policy.MaxTimeout`。
-     - snapshot/read-only `Policy.Mode.DisableClientMode=true` 时, 拒绝任何携带 `mode` 键 (含 `null`、空串与非字符串), 且对外工具 Schema 不暴露 `mode`; W1b writable 仅在 `false` + 非空 `AllowedModes` 时暴露该字段, 原始 JSON 边界与 manager 均校验 whitelist。`json_schema` 同样按 inline/schema 两个独立 opt-in 选择 typed input。服务端固定 `--mode` 仍仅来自 `Policy.Mode.FixedMode` 的实测白名单, 永不透传客户端值。default profile 不做上述 protected 校验, 保持上游行为。
+     - snapshot/read-only `Policy.Mode.DisableClientMode=true` 时, 拒绝任何携带 `mode` 键 (含 `null`、空串与非字符串), 且对外工具 Schema 不暴露 `mode`; W1b writable 仅在 `false` + 非空 `ClientAllowedModes` 时暴露该字段, 原始 JSON 边界与 manager 均校验 client whitelist。`json_schema` 同样按 inline/schema 两个独立 opt-in 选择 typed input。服务端固定 `--mode` 仍仅来自 `Policy.Mode.FixedMode` 的实测白名单, 永不透传客户端值。default profile 不做上述 protected 校验, 保持上游行为。
    - **会话续接策略**:
      - `Policy.DisableContinueLatest` 或 `SessionPolicy` 为 `managed-only` / `disabled` 时, 拒绝 `req.ContinueLatest == true`。
      - `SessionPolicy == disabled`: 拒绝非空 `req.ConversationID`, 不向 Pi 返回可复用会话字段。

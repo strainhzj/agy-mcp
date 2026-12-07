@@ -134,11 +134,24 @@ func TestResolveW1bParameterRelaxation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("resolve: %v", err)
 		}
-		if c.Policy.Mode.DisableClientMode || len(c.Policy.Mode.AllowedModes) != 2 {
+		if c.Policy.Mode.DisableClientMode || len(c.Policy.Mode.ClientAllowedModes) != 2 {
 			t.Fatalf("mode-only policy = %+v, want client mode with two whitelist values", c.Policy.Mode)
+		}
+		if err := c.Policy.Mode.CheckClientMode("review"); err != nil {
+			t.Fatalf("client whitelist refused request mode: %v", err)
 		}
 		if !c.Policy.DisableJSONSchema {
 			t.Fatal("mode-only opt-in changed json_schema")
+		}
+	})
+
+	t.Run("client whitelist does not authorize fixed mode", func(t *testing.T) {
+		env := w1EnvV2(t)
+		env[EnvDisableMode] = "false"
+		env[EnvAllowedModes] = "client-only"
+		env[EnvFixedMode] = "client-only"
+		if _, err := resolveFor(t, env); err == nil || !strings.Contains(err.Error(), "fixed mode") {
+			t.Fatalf("client whitelist authorized unmeasured fixed mode: %v", err)
 		}
 	})
 

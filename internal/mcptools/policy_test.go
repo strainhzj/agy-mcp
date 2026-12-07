@@ -61,7 +61,7 @@ func writableProtectedPolicy(t *testing.T, root string) policy.Policy {
 	pol.InlineJSONSchemaOnly = true
 	pol.DisableJSONSchema = false
 	pol.Mode.DisableClientMode = false
-	pol.Mode.AllowedModes = []string{"accept-edits", "review"}
+	pol.Mode.ClientAllowedModes = []string{"accept-edits", "review"}
 	return pol
 }
 

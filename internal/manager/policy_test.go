@@ -239,7 +239,7 @@ func TestNormalizeRequestSchema(t *testing.T) {
 		pol.WorkspaceKind = policy.WorkspaceKindCopy
 		pol.AccessCeiling = policy.AccessWorkspaceWrite
 		pol.Mode.DisableClientMode = false
-		pol.Mode.AllowedModes = []string{"accept-edits", "review"}
+		pol.Mode.ClientAllowedModes = []string{"accept-edits", "review"}
 		m := newManager(t, managerOpts{pol: pol})
 		if _, err := m.normalizeRequest(StartRequest{Prompt: "p", Mode: "review", Timeout: time.Minute}); err != nil {
 			t.Fatalf("whitelisted mode refused: %v", err)

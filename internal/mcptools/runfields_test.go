@@ -87,7 +87,7 @@ func TestW1bProtectedToolsListMatchesEnabledFields(t *testing.T) {
 			}
 			pol.Mode.DisableClientMode = !tc.mode
 			if !tc.mode {
-				pol.Mode.AllowedModes = nil
+				pol.Mode.ClientAllowedModes = nil
 			}
 			pol.InlineJSONSchemaOnly = tc.schema
 			pol.DisableJSONSchema = !tc.schema

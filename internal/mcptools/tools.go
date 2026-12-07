@@ -568,7 +568,7 @@ func protectedServerInstructions(pol policy.Policy) string {
 			b.WriteString("- json_schema is refused; describe the expected output shape in the prompt instead.\n")
 		}
 		if protectedModeEnabled(pol) {
-			b.WriteString("- mode is accepted only when it is one of the configured client-mode whitelist values: " + strings.Join(pol.Mode.AllowedModes, ", ") + ".\n")
+			b.WriteString("- mode is accepted only when it is one of the configured client-mode whitelist values: " + strings.Join(pol.Mode.ClientAllowedModes, ", ") + ".\n")
 		} else {
 			b.WriteString("- The mode parameter is refused: whether agy runs with a --mode flag is this server's decision alone.\n")
 		}

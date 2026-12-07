@@ -82,9 +82,13 @@ type ModePolicy struct {
 	// at all. Empty means no --mode flag. A non-empty value must appear in
 	// AllowedModes.
 	FixedMode string
-	// AllowedModes is the static whitelist for FixedMode and, when client mode
-	// is enabled on a writable protected instance, for the request's mode.
+	// AllowedModes is the measured static whitelist for FixedMode. Client mode
+	// has a separate whitelist because a caller-supplied value is not evidence
+	// that the server may use the same value on its own authority.
 	AllowedModes []string
+	// ClientAllowedModes is the whitelist for a caller-supplied mode on a
+	// writable protected instance. It is populated by AGY_MCP_ALLOWED_MODES.
+	ClientAllowedModes []string
 }
 
 // FixedModeArg returns the --mode flag pair the server should pass, or nil
@@ -105,10 +109,10 @@ func (m ModePolicy) Validate() error {
 		return nil
 	}
 	if len(m.AllowedModes) == 0 {
-		return fmt.Errorf("fixed mode %q is not allowed: the whitelist of measured modes is empty, so no fixed mode can be configured until the mode's effect on tool permissions and write gating has been measured", m.FixedMode)
+		return fmt.Errorf("fixed mode %q is not allowed: the measured fixed-mode whitelist is empty, so no fixed mode can be configured until the mode's effect on tool permissions and write gating has been measured", m.FixedMode)
 	}
 	if !slices.Contains(m.AllowedModes, m.FixedMode) {
-		return fmt.Errorf("fixed mode %q is not in the whitelist (%s)", m.FixedMode, strings.Join(m.AllowedModes, ", "))
+		return fmt.Errorf("fixed mode %q is not in the measured fixed-mode whitelist (%s)", m.FixedMode, strings.Join(m.AllowedModes, ", "))
 	}
 	return nil
 }
@@ -123,11 +127,11 @@ func (m ModePolicy) CheckClientMode(mode string) error {
 	if m.DisableClientMode {
 		return fmt.Errorf("mode is not accepted by this server; the server decides whether agy runs with a mode")
 	}
-	if len(m.AllowedModes) == 0 {
+	if len(m.ClientAllowedModes) == 0 {
 		return fmt.Errorf("mode %q is not allowed: the client-mode whitelist is empty", mode)
 	}
-	if !slices.Contains(m.AllowedModes, mode) {
-		return fmt.Errorf("mode %q is not in the client-mode whitelist (%s)", mode, strings.Join(m.AllowedModes, ", "))
+	if !slices.Contains(m.ClientAllowedModes, mode) {
+		return fmt.Errorf("mode %q is not in the client-mode whitelist (%s)", mode, strings.Join(m.ClientAllowedModes, ", "))
 	}
 	return nil
 }
@@ -399,8 +403,8 @@ func (p *Policy) normalizeProtected() error {
 		p.DisableJSONSchema = true
 		return nil
 	}
-	if !p.Mode.DisableClientMode && len(p.Mode.AllowedModes) == 0 {
-		return fmt.Errorf("%s=false under profile %s requires a non-empty AGY_MCP_ALLOWED_MODES whitelist", "AGY_MCP_DISABLE_MODE", ProfilePi)
+	if !p.Mode.DisableClientMode && len(p.Mode.ClientAllowedModes) == 0 {
+		return fmt.Errorf("%s=false under profile %s requires a non-empty AGY_MCP_ALLOWED_MODES client-mode whitelist", "AGY_MCP_DISABLE_MODE", ProfilePi)
 	}
 	p.DisableJSONSchema = !p.InlineJSONSchemaOnly
 	return nil

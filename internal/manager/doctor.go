@@ -514,7 +514,7 @@ func (m *Manager) protectedPolicyLines(say func(string, ...any)) {
 	}
 	if p.WritableParametersAllowed() {
 		if !p.Mode.DisableClientMode {
-			say("client mode whitelist %s", strings.Join(p.Mode.AllowedModes, ", "))
+			say("client mode whitelist %s", strings.Join(p.Mode.ClientAllowedModes, ", "))
 		} else {
 			say("client mode refused; server passes no --mode unless a measured fixed mode is configured")
 		}

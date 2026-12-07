@@ -309,7 +309,7 @@ func (in managedWritableSyncInput) toStartRequest(pol policy.Policy) (manager.St
 // it, and an unrestricted server produces an empty map (the gate is then a
 // no-op).
 func protectedModeEnabled(pol policy.Policy) bool {
-	return pol.Protected() && pol.WritableParametersAllowed() && !pol.Mode.DisableClientMode && len(pol.Mode.AllowedModes) > 0
+	return pol.Protected() && pol.WritableParametersAllowed() && !pol.Mode.DisableClientMode && len(pol.Mode.ClientAllowedModes) > 0
 }
 
 func protectedJSONSchemaEnabled(pol policy.Policy) bool {

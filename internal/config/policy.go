@@ -211,9 +211,8 @@ const (
 // It is empty on purpose in this build. A fixed mode is a server-side
 // decision about what agy is allowed to do, and the plan's T1 boundary note
 // requires the value's effect on tool permissions and write gating to be
-// measured before it enters a whitelist. A writable W1b deployment may supply
-// EnvAllowedModes for its separately admitted client-mode values; those values
-// must still be measured before they are used as a fixed mode.
+// measured before it enters a whitelist. EnvAllowedModes is a separate
+// client-mode allowlist and cannot authorize a value as a fixed mode.
 var MeasuredFixedModes []string
 
 // HTTPGuard carries the resolved HTTP transport limits. The zero value means
@@ -432,9 +431,9 @@ func resolvePolicy(c *Config) error {
 		p.Mode.FixedMode = raw
 	}
 	// Fixed modes keep the measured build-time whitelist everywhere. The
-	// caller-mode whitelist is applied later, after the manifest has identified
-	// a writable protected workspace, so the new variable cannot change v1 or
-	// read-only behavior.
+	// caller-mode whitelist is applied later to ClientAllowedModes, after the
+	// manifest has identified a writable protected workspace, so it cannot
+	// change v1 or read-only behavior or authorize a fixed mode.
 	p.Mode.AllowedModes = MeasuredFixedModes
 	if p.AllowedHosts, err = resolveAllowedHosts(); err != nil {
 		return err
@@ -986,13 +985,13 @@ func applyProfileRequirements(c *Config) error {
 	if writable {
 		if raw, set := os.LookupEnv(EnvAllowedModes); set {
 			if raw == "" {
-				return fmt.Errorf("%s is set but empty; want a comma-separated non-empty mode whitelist", EnvAllowedModes)
+				return fmt.Errorf("%s is set but empty; want a comma-separated non-empty client-mode whitelist", EnvAllowedModes)
 			}
 			modes, err := splitList(EnvAllowedModes, raw)
 			if err != nil {
 				return err
 			}
-			p.Mode.AllowedModes = modes
+			p.Mode.ClientAllowedModes = modes
 		}
 	}
 	inline, _, err := lookupBool(EnvInlineJSONSchemaOnly)
@@ -1015,8 +1014,8 @@ func applyProfileRequirements(c *Config) error {
 		if !writable {
 			return fmt.Errorf("%s=false conflicts with profile %s for a non-writable workspace", EnvDisableMode, policy.ProfilePi)
 		}
-		if len(p.Mode.AllowedModes) == 0 {
-			return fmt.Errorf("%s=false under profile %s requires a non-empty %s whitelist", EnvDisableMode, policy.ProfilePi, EnvAllowedModes)
+		if len(p.Mode.ClientAllowedModes) == 0 {
+			return fmt.Errorf("%s=false under profile %s requires a non-empty %s client-mode whitelist", EnvDisableMode, policy.ProfilePi, EnvAllowedModes)
 		}
 	}
 	p.Mode.DisableClientMode = modeDisabled

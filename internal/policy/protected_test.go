@@ -207,7 +207,7 @@ func TestWritableParametersAllowedAndNormalization(t *testing.T) {
 	t.Run("client mode only", func(t *testing.T) {
 		p := base
 		p.Mode.DisableClientMode = false
-		p.Mode.AllowedModes = []string{"accept-edits"}
+		p.Mode.ClientAllowedModes = []string{"accept-edits"}
 		if err := p.ValidateAndNormalize(); err != nil {
 			t.Fatalf("mode-only writable policy refused: %v", err)
 		}
@@ -226,7 +226,7 @@ func TestWritableParametersAllowedAndNormalization(t *testing.T) {
 		p := base
 		p.InlineJSONSchemaOnly = true
 		p.Mode.DisableClientMode = false
-		p.Mode.AllowedModes = []string{"accept-edits"}
+		p.Mode.ClientAllowedModes = []string{"accept-edits"}
 		if err := p.ValidateAndNormalize(); err != nil {
 			t.Fatalf("combined writable policy refused: %v", err)
 		}
@@ -242,7 +242,7 @@ func TestWritableParametersAllowedAndNormalization(t *testing.T) {
 			t.Fatal("read-only policy accepted inline schema")
 		}
 		p.Mode.DisableClientMode = false
-		p.Mode.AllowedModes = []string{"accept-edits"}
+		p.Mode.ClientAllowedModes = []string{"accept-edits"}
 		if err := p.ValidateAndNormalize(); err == nil {
 			t.Fatal("read-only policy accepted client mode opt-out")
 		}

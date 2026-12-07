@@ -37,8 +37,9 @@ func opsdMain(args []string, stdout, stderr io.Writer) int {
 	server, err := opsd.NewServer(opsd.Config{
 		InstanceID: cfg.InstanceID, LedgerDir: cfg.LedgerDir, Secret: secret,
 		ControlSocket: cfg.ControlSocket, JobSocketDir: cfg.JobSocketDir,
-		HistoryDir:  cfg.HistoryDir,
-		DomainEmpty: func() (bool, error) { return opsd.CgroupDomainEmpty(cfg.DomainCgroup) },
+		HistoryDir:      cfg.HistoryDir,
+		OpsIssuedMarker: cfg.OpsIssuedMarker,
+		DomainEmpty:     func() (bool, error) { return opsd.CgroupDomainEmpty(cfg.DomainCgroup) },
 		JobDomainEmpty: func(jobID string) (bool, error) {
 			return opsd.CgroupDomainEmpty(filepath.Join(cfg.DomainCgroup, jobID))
 		},

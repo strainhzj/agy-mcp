@@ -20,7 +20,13 @@ func selfCgroupPath() (string, error) {
 	}
 	for _, line := range strings.Split(string(b), "\n") {
 		if rest, ok := strings.CutPrefix(line, "0::"); ok {
-			return filepath.Join("/sys/fs/cgroup", strings.TrimSpace(rest)), nil
+			path := filepath.Join("/sys/fs/cgroup", strings.TrimSpace(rest))
+			// The control plane enrolls in control/; job groups are siblings
+			// under the delegated unit root, never children of control/.
+			if filepath.Base(path) == "control" {
+				path = filepath.Dir(path)
+			}
+			return path, nil
 		}
 	}
 	return "", errors.New("no unified-hierarchy entry in /proc/self/cgroup")

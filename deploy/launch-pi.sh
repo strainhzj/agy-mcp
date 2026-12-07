@@ -233,6 +233,9 @@ if [ -n "$PI_CGROUP" ]; then
     case "$PI_CGROUP" in /*) ;; *) die "PI_CGROUP must be an absolute path" ;; esac
     [ -d "$PI_CGROUP" ] || die "PI_CGROUP $PI_CGROUP does not exist; run the root-side setup (deploy/setup-pi-local-root.sh) first"
     [ -w "$PI_CGROUP/cgroup.procs" ] || die "PI_CGROUP $PI_CGROUP is not writable by this user; the root-side setup must chown the subtree to the running user"
+    if [ "$PI_WORKSPACE_KIND" != snapshot ]; then
+        mkdir -p "$PI_CGROUP/control" "$PI_CGROUP/jobs"
+    fi
 fi
 # W1 preflight runs before any destructive workspace/staging change. The
 # snapshot/v1 path keeps its historical ordering; writable deployments refuse
@@ -520,7 +523,7 @@ if [ "$PI_WORKSPACE_KIND" != snapshot ]; then
     chmod 440 "$stage/client-acl.json"
     mkdir -p "$stage/hooks" "$stage/git-hooks"
     if [ -d "$PI_SNAPSHOT_DIR/.agents" ]; then
-        cp -a "$PI_SNAPSHOT_DIR/.agents/." "$stage/hooks/"
+        cp -r "$PI_SNAPSHOT_DIR/.agents/." "$stage/hooks/" && chmod -R u+rwX "$stage/hooks"
     fi
     [ -f "$PI_SNAPSHOT_DIR/.git/config" ] || die "writable workspace has no .git/config"
     if grep -Eiq '^[[:space:]]*(hookspath|fsmonitor|include|partialclone|promisor|filter\.|credential)' "$PI_SNAPSHOT_DIR/.git/config"; then
@@ -529,7 +532,7 @@ if [ "$PI_WORKSPACE_KIND" != snapshot ]; then
     cp "$PI_SNAPSHOT_DIR/.git/config" "$stage/git-config"
     chmod 440 "$stage/git-config"
     if [ -d "$PI_SNAPSHOT_DIR/.git/hooks" ]; then
-        cp -a "$PI_SNAPSHOT_DIR/.git/hooks/." "$stage/git-hooks/"
+        cp -r "$PI_SNAPSHOT_DIR/.git/hooks/." "$stage/git-hooks/" && chmod -R u+rwX "$stage/git-hooks"
     fi
     mkdir -p "$PI_CONTROL_DIR/interlock"
     chmod 700 "$PI_CONTROL_DIR/interlock"
@@ -729,8 +732,11 @@ fi
 '
         printf '# itself is bounded and egress-scoped like every later job.
 '
-        printf 'echo "$$" > /cgroup/cgroup.procs
-'
+        if [ "$PI_WORKSPACE_KIND" = snapshot ]; then
+            printf 'echo "$$" > /cgroup/cgroup.procs\n'
+        else
+            printf 'echo "$$" > /cgroup/control/cgroup.procs\n'
+        fi
     fi
     printf '# Cold start: the worker path (wrapper, inner namespace, pinned agy) must\n'
     printf '# answer before the service opens its port. This runs BEFORE any\n'
@@ -859,12 +865,18 @@ if [ -n "$PI_CGROUP" ]; then
     CG_BIND="--bind $PI_CGROUP /cgroup"
 fi
 INTERLOCK_BIND=""
+CGROUP_SELF_BIND=""
 if [ "$PI_WORKSPACE_KIND" != snapshot ]; then
     INTERLOCK_BIND="--bind $PI_CONTROL_DIR/interlock /control-interlock"
+    if [ -n "$PI_CGROUP" ]; then
+        CGROUP_SELF_BIND="--bind $PI_CGROUP $PI_CGROUP"
+    fi
 fi
 OPSD_BIND=""
 if [ "$PI_ACCESS_CEILING" = ops ]; then
-    OPSD_BIND="--ro-bind $PI_OPSD_SOCKET /run/agy-ops/ctl.sock"
+    # The outer namespace's /run is a private tmpfs, so the daemon socket is
+    # bound by its host path at the same in-namespace location.
+    OPSD_BIND="--bind $PI_OPSD_SOCKET /run/agy-ops/ctl.sock"
 fi
 
 # The snapshot is bound at the neutral path the project manifest names as
@@ -892,6 +904,7 @@ exec "$PI_BWRAP" \
     --tmpfs /tmp \
     --tmpfs /home \
     --tmpfs /run \
+    --ro-bind-try /sys /sys \
     --ro-bind "$PI_SNAPSHOT_DIR" "$PI_SNAPSHOT_MOUNT" \
     --bind "$PI_STATE_DIR" /state \
     $SESSION_OUT_TMPFS \
@@ -900,6 +913,7 @@ exec "$PI_BWRAP" \
     --bind "$PI_STATE_DIR/sessions-live" /sesslive \
     $CG_BIND \
     $INTERLOCK_BIND \
+    $CGROUP_SELF_BIND \
     $OPSD_BIND \
     --die-with-parent \
     --new-session \

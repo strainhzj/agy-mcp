@@ -36,6 +36,10 @@ func main() {
 		os.Exit(opsdMain(os.Args[2:], os.Stdout, os.Stderr))
 	}
 
+	if len(os.Args) >= 2 && os.Args[1] == "sysaudit" {
+		os.Exit(sysauditMain(os.Args[2:], os.Stdout, os.Stderr))
+	}
+
 	if len(os.Args) >= 2 && os.Args[1] == "opsd-script-helper" {
 		if err := opsd.RunScriptHelper(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "opsd-script-helper: %v\n", err)

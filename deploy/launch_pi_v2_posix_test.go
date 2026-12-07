@@ -309,3 +309,18 @@ func TestLauncherSecondInstancePreservesLiveStage(t *testing.T) {
 		t.Fatal("second launcher ran another probe")
 	}
 }
+
+func TestLauncherCopyReadOnlyOmitsWriteAdmissionEnvironment(t *testing.T) {
+	control, _, stage := runLauncherFixtureWithAccess(t, "copy", "read-only")
+	launch, err := os.ReadFile(filepath.Join(stage, "launch.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(launch), "AGY_MCP_WORKSPACE_MIN_FREE") {
+		t.Fatalf("copy+RO launch still exports the write admission threshold: %s", launch)
+	}
+	manifest, err := os.ReadFile(filepath.Join(control, "project-manifest.json"))
+	if err != nil || !strings.Contains(string(manifest), `"access_ceiling":"read-only"`) {
+		t.Fatalf("copy+RO manifest = %s (%v)", manifest, err)
+	}
+}

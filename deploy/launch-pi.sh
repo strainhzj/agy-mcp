@@ -794,7 +794,9 @@ fi
     if [ "$PI_WORKSPACE_KIND" != snapshot ]; then
         printf 'export AGY_MCP_CLIENT_ACL=/stage/client-acl.json\n'
         printf "export AGY_MCP_GIT_BIN='%s'\n" "$AGY_MCP_GIT_BIN"
-        printf 'export AGY_MCP_WORKSPACE_MIN_FREE=%s\n' "$PI_WORKSPACE_MIN_FREE"
+        if [ "$PI_ACCESS_CEILING" != read-only ]; then
+            printf 'export AGY_MCP_WORKSPACE_MIN_FREE=%s\n' "$PI_WORKSPACE_MIN_FREE"
+        fi
         printf 'export AGY_MCP_OPS_ISSUED_FILE=/control-interlock/ops-issued\n'
         if [ "$PI_ACCESS_CEILING" = ops ]; then
             printf 'export AGY_MCP_OPSD_SOCKET=/run/agy-ops/ctl.sock\n'

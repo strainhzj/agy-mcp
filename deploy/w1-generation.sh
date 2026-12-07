@@ -96,8 +96,8 @@ rollback() {
     [ ! -f "$B/project-manifest.json" ] || cp -a "$B/project-manifest.json" "$W/control/project-manifest.json"
     [ ! -f "$B/workspace-epoch" ] || cp -a "$B/workspace-epoch" "$W/control/workspace-epoch"
     [ ! -f "$B/opsd.json" ] || cp -a "$B/opsd.json" "$W/opsd.json"
-    [ ! -f "$B/agy-mcp" ] || install -m 755 "$B/agy-mcp" "$REPO/run/bin/agy-mcp"
-    [ ! -f "$B/launch-pi.sh" ] || install -m 755 "$B/launch-pi.sh" "$REPO/deploy/launch-pi.sh"
+    [ ! -f "$B/agy-mcp" ] || cp -a "$B/agy-mcp" "$REPO/run/bin/agy-mcp"
+    [ ! -f "$B/launch-pi.sh" ] || cp -a "$B/launch-pi.sh" "$REPO/deploy/launch-pi.sh"
     if [ "$OPS_WAS_ACTIVE" = 1 ]; then
         systemctl start "$OPS_UNIT" 2>/dev/null || true
     fi

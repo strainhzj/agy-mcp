@@ -7,12 +7,31 @@ import (
 	"syscall"
 )
 
-// SpawnIntoCgroup is Linux-only: clone3 with CLONE_INTO_CGROUP has no
-// portable form, and the writable pipeline refuses admissions rather than
-// spawning with a migration window. See proc_clone_linux.go.
-var CgroupSpawnUnsupported = syscall.ENOSYS
+// SpawnOptions carries the child-shaping flags of SpawnIntoCgroup. It exists
+// on every platform so callers keep one shape; see proc_clone_linux.go for
+// the field docs.
+type SpawnOptions struct {
+	Dir       string
+	NewPgroup bool
+	Setsid    bool
+	Stdin     *os.File
+	Stdout    *os.File
+	Stderr    *os.File
+	ExtraDups []Dup
+}
 
-func SpawnIntoCgroup(cgDirFD uintptr, argv0 string, argv []string, env []string, dir string, newPgroup bool, stdin, stdout, stderr *os.File) (int, error) {
+// Dup is one child-side descriptor move.
+type Dup struct {
+	From *os.File
+	To   uint64
+}
+
+// CgroupSpawnUnsupported reports that the clone3 primitive is unavailable on
+// this platform; a writable admission refuses rather than spawning with a
+// migration window.
+var CgroupSpawnUnsupported error = syscall.ENOSYS
+
+func SpawnIntoCgroup(cgDirFD uintptr, argv0 string, argv []string, env []string, opts SpawnOptions) (int, error) {
 	return -1, CgroupSpawnUnsupported
 }
 

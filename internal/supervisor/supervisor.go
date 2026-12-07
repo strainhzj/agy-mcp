@@ -380,6 +380,38 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 	// id observable while the run is still going (the init event carries it) and
 	// what turns an interrupted run into recoverable partial text.
 	//
+	// The atomic cgroup spawn (design section 4.4-2): write and ops jobs on a
+	// writable instance are born inside the job's delegated cgroup, so no
+	// window exists in which the worker runs outside the group it is accounted
+	// and reaped in. Setup failures refuse the job with ExitSpawnFail - the
+	// classification the design gives a pre-run spawn problem - rather than
+	// silently falling back to a migration-shaped spawn.
+	rawSpawn := false
+	var jobCGFile *os.File
+	var hs *handshake
+	if protectedJob && (m.Access == string(policy.AccessWorkspaceWrite) || m.Access == string(policy.AccessOps)) && proc.CgroupSpawnUnsupported == nil {
+		cgDir, cgErr := selfCgroupPath()
+		jobCG := ""
+		if cgErr == nil {
+			jobCG = filepath.Join(cgDir, "jobs", "job-"+m.ID)
+			if mkErr := os.MkdirAll(jobCG, 0o700); mkErr != nil {
+				cgErr = mkErr
+			}
+		}
+		if cgErr == nil {
+			jobCGFile, cgErr = os.Open(jobCG)
+		}
+		if cgErr == nil {
+			hs, cgErr = newHandshake()
+		}
+		if cgErr != nil {
+			_ = jobstore.WriteExitCodeDir(jobDir, jobstore.ExitSpawnFail)
+			return fmt.Errorf("job %s: cgroup spawn setup: %w", m.ID, cgErr)
+		}
+		defer jobCGFile.Close()
+		rawSpawn = true
+	}
+
 	// An explicit pipe, not cmd.StdoutPipe: Wait closes a StdoutPipe as soon as it
 	// reaps the process, which would truncate a drain still running on its own
 	// goroutine. Owning both ends means Wait touches neither, so the drain ends
@@ -397,16 +429,54 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 	// doing that terminal ioctl is stopped by SIGTTOU (state T) before it emits any
 	// output, so a run launched from a real terminal would otherwise hang until the
 	// timeout. A detached session removes the controlling terminal, so agy runs.
+	// Session setup runs on the exec path (proc.ConfigureSession setsid/Setpgid);
+	// the raw spawn carries the equivalent setsid flag itself.
+
 	proc.ConfigureSession(cmd)
 
 	if selectsStreamJSON(args) {
 		markStreamJSON(jobDir, errW)
 	}
 
-	if err := cmd.Start(); err != nil {
-		_ = pw.Close()
-		_ = jobstore.WriteExitCodeDir(jobDir, jobstore.ExitSpawnFail)
-		return err
+	var workerPID int
+	if rawSpawn {
+		// The raw spawn owns the stdio descriptors: stdout is the stream pipe's
+		// write end, stderr is a fresh pipe the supervisor drains through the
+		// capped writer (the cap survives, the descriptor plumbing moves), and
+		// fd 3 is the handshake the generated wrapper blocks on.
+		errPr, errPw, perr := os.Pipe()
+		if perr != nil {
+			_ = pw.Close()
+			hs.release(false)
+			_ = jobstore.WriteExitCodeDir(jobDir, jobstore.ExitSpawnFail)
+			return perr
+		}
+		go func() {
+			_, _ = io.Copy(errW, errPr)
+			_ = errPr.Close()
+		}()
+		spawnPID, serr := proc.SpawnIntoCgroup(jobCGFile.Fd(), cmd.Path, cmd.Args, cmd.Env,
+			proc.SpawnOptions{
+				Dir: cmd.Dir, Setsid: true,
+				Stdin: devnull, Stdout: pw, Stderr: errPw,
+				ExtraDups: []proc.Dup{{From: hs.child, To: 3}},
+			})
+		_ = errPw.Close()
+		if serr != nil {
+			_ = pw.Close()
+			hs.release(false)
+			_ = jobstore.WriteExitCodeDir(jobDir, jobstore.ExitSpawnFail)
+			return fmt.Errorf("job %s: cgroup spawn: %w", m.ID, serr)
+		}
+		workerPID = spawnPID
+		hs.release(true) // B7 把放行点换成审计门; 本批先在 spawn 成功即放行
+	} else {
+		if err := cmd.Start(); err != nil {
+			_ = pw.Close()
+			_ = jobstore.WriteExitCodeDir(jobDir, jobstore.ExitSpawnFail)
+			return err
+		}
+		workerPID = cmd.Process.Pid
 	}
 	// The worker is past the spawn line: record running so a dead supervisor
 	// with a running holder tells the sweep the worker may still live (the
@@ -415,6 +485,7 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 	if m.Access != "" {
 		if h, err := wslock.LoadHolder(filepath.Dir(filepath.Dir(jobDir)), m.ID); err == nil {
 			h.WorkerState = wslock.WorkerRunning
+			h.CgroupPath = jobCgroupPath(m.ID)
 			_ = wslock.WriteHolder(filepath.Dir(filepath.Dir(jobDir)), h)
 		}
 	}
@@ -427,14 +498,22 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 	// killOnClose=true: if the supervisor itself dies unexpectedly, the Job Object
 	// closing tears down agy and its descendants too (on Windows), rather than
 	// leaking them; on Linux the flag is a no-op (a crashing supervisor orphans agy).
-	grp, err := proc.Track(cmd, true)
-	if err != nil {
-		// Track only fails before Start, which already succeeded above; treat an
-		// unexpected failure as fatal, killing agy so it cannot outlive the sentinel.
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		_ = jobstore.WriteExitCodeDir(jobDir, jobstore.ExitSpawnFail)
-		return err
+	var grp groupHandle
+	if rawSpawn {
+		// setsid in the child made pid == pgid == session id: the -pgid kills
+		// reach exactly the worker tree.
+		grp = rawGroupHandle{pgid: workerPID}
+	} else {
+		g, err := proc.Track(cmd, true)
+		if err != nil {
+			// Track only fails before Start, which already succeeded above; treat an
+			// unexpected failure as fatal, killing agy so it cannot outlive the sentinel.
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			_ = jobstore.WriteExitCodeDir(jobDir, jobstore.ExitSpawnFail)
+			return err
+		}
+		grp = g
 	}
 	defer func() { _ = grp.Close() }()
 
@@ -496,7 +575,23 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 	drained := make(chan streamOutcome, 1)
 	go func() { drained <- consumeStream(jobDir, pr, outW) }()
 
-	waitErr := cmd.Wait()
+	var waitErr error
+	var rawCode int
+	var rawWaitFailed bool
+	var rawSignalTerm bool
+	if rawSpawn {
+		// Reap the clone3 child directly: os/exec must not be mixed with a raw
+		// spawn (it waits through its own reaper). WaitPid returns the shell
+		// exit-code convention already (128+signal), matching what the exec
+		// path derives from its ExitError.
+		code, werr := proc.WaitPid(workerPID)
+		rawCode = code
+		rawWaitFailed = werr != nil
+		rawSignalTerm = werr == nil && code == 128+int(syscall.SIGTERM)
+		waitErr = werr
+	} else {
+		waitErr = cmd.Wait()
+	}
 	close(done)
 
 	// agy is reaped. Normally every descendant is gone too, the write end is
@@ -522,7 +617,30 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 	// Classification and the terminal sentinel write live in
 	// writeTerminalSentinel; it decides between the external-stop shape (no
 	// sentinel, restore reports interrupted) and the recorded exit codes.
-	return writeTerminalSentinel(jobDir, waitErr, externalStop, timedOut, cancelled)
+	// The exec path extracts its code and its SIGTERM-death verdict from the
+	// ExitError; the raw path arrived with both already in shell convention.
+	if !rawSpawn {
+		// Mirror the original extraction exactly: waitErr == nil (a clean
+		// reap) must leave the code at 0 with waitFailed false, because the
+		// cancelled path below resolves a nil reap to ExitSIGTERM - the fake
+		// agy scripts a cancel kills can reap cleanly, and that classification
+		// is contract (regressed and caught by
+		// TestSupervisorCancelFileWritesSIGTERMSentinel).
+		if waitErr != nil {
+			if ee, ok := errors.AsType[*exec.ExitError](waitErr); ok {
+				rawCode = ee.ExitCode()
+				if rawCode < 0 {
+					rawCode = signalExitCode(ee)
+				}
+				rawWaitFailed = true
+				rawSignalTerm = sigtermDeath(ee)
+			} else {
+				rawCode = 1
+				rawWaitFailed = true
+			}
+		}
+	}
+	return writeTerminalSentinel(jobDir, rawCode, rawWaitFailed, rawSignalTerm, externalStop, timedOut, cancelled)
 }
 
 // writeTerminalSentinel applies the supervisor's termination overrides and
@@ -548,12 +666,11 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 // interrupted exactly as on the channel-observed path. A present file means a
 // manager cancel the supervisor missed observing in time, and the sentinel is
 // still written (cancelled).
-func writeTerminalSentinel(jobDir string, waitErr error, externalStop, timedOut, cancelled <-chan struct{}) error {
+func writeTerminalSentinel(jobDir string, code int, waitFailed, signalTerm bool, externalStop, timedOut, cancelled <-chan struct{}) error {
 	if closed(externalStop) {
 		return nil
 	}
-	if ee, ok := errors.AsType[*exec.ExitError](waitErr); ok && sigtermDeath(ee) &&
-		!closed(timedOut) && !closed(cancelled) {
+	if signalTerm && !closed(timedOut) && !closed(cancelled) {
 		// An unflagged SIGTERM death can only be an external termination or a
 		// manager cancel whose observation lost the race; the cancel sentinel
 		// file on disk is the ground truth (the manager writes it before its
@@ -567,19 +684,24 @@ func writeTerminalSentinel(jobDir string, waitErr error, externalStop, timedOut,
 			return nil
 		}
 	}
-	code := 0
-	if waitErr != nil {
-		if ee, ok := errors.AsType[*exec.ExitError](waitErr); ok {
-			code = ee.ExitCode()
-			if code < 0 {
-				// Killed by a signal. Classify by which signal so an OOM kill
-				// or a crash is reported as a failure, not mistaken for a user
-				// cancel.
-				code = signalExitCode(ee)
-			}
-		} else {
-			code = 1
-		}
-	}
-	return jobstore.WriteExitCodeDir(jobDir, resolveExitCode(code, waitErr != nil, closed(timedOut), closed(cancelled)))
+	return jobstore.WriteExitCodeDir(jobDir, resolveExitCode(code, waitFailed, closed(timedOut), closed(cancelled)))
 }
+
+// groupHandle is the process-tree kill seam both spawn paths share: the exec
+// path wraps proc.Track's group, the raw spawn path wraps the clone3 child's
+// own group (setsid made pid == pgid).
+type groupHandle interface {
+	Terminate(sig syscall.Signal) error
+	Close() error
+}
+
+// rawGroupHandle kills the worker's process group by -pgid. Close is a no-op:
+// the raw path reaps through proc.WaitPid, which is the only reaper for the
+// child.
+type rawGroupHandle struct{ pgid int }
+
+func (g rawGroupHandle) Terminate(sig syscall.Signal) error {
+	return syscall.Kill(-g.pgid, sig)
+}
+
+func (g rawGroupHandle) Close() error { return nil }

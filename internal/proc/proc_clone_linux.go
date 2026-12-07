@@ -50,21 +50,50 @@ type cloneArgs struct {
 // CgroupSpawnUnsupported reports that the clone3 primitive is unavailable on
 // this platform; a writable admission refuses rather than spawning with a
 // migration window.
-var CgroupSpawnUnsupported = syscall.ENOSYS
+var CgroupSpawnUnsupported error = syscall.ENOSYS
+
+// SpawnOptions carries the child-shaping flags of SpawnIntoCgroup.
+type SpawnOptions struct {
+	// Dir is the child's working directory; empty keeps the caller's.
+	Dir string
+	// NewPgroup makes the child its own process group (setpgid(0,0)), so a
+	// supervisor's -pgid escalation reaches only the worker tree.
+	NewPgroup bool
+	// Setsid makes the child a session leader without a controlling terminal
+	// (setsid(2)). It implies a fresh process group; agy opens /dev/tty and
+	// would otherwise be stopped by SIGTTOU under a real terminal.
+	Setsid bool
+	// Stdin/Stdout/Stderr are dup'd over the child's 0/1/2. nil leaves the
+	// inherited descriptor.
+	Stdin  *os.File
+	Stdout *os.File
+	Stderr *os.File
+	// ExtraDups dup additional descriptors to fixed numbers before the exec
+	// (fd 3 for the fd3 handshake: bubblewrap passes extra descriptors
+	// through unchanged, MEASURED W0-7). dup2 clears close-on-exec on the
+	// target, so the exec keeps it.
+	ExtraDups []Dup
+}
+
+// Dup is one child-side descriptor move: from (the parent-side fd the child
+// inherited) to (the number the execed program sees).
+type Dup struct {
+	From *os.File
+	To   uint64
+}
 
 // SpawnIntoCgroup forks the caller with clone3(CLONE_INTO_CGROUP) and execs
 // argv0 in the child, which is born directly inside the cgroup named by
-// cgDirFD. stdin/stdout/stderr are dup'd over the child's 0/1/2 before the
-// exec; dir is chdir'd when non-empty. It returns the child's pid; the
-// caller reaps it (syscall.Wait4) - os/exec cannot be mixed with this spawn,
-// because os/exec waits through its own reaper.
+// cgDirFD. It returns the child's pid; the caller reaps it (syscall.Wait4) -
+// os/exec cannot be mixed with this spawn, because os/exec waits through its
+// own reaper.
 //
 // The child is single-threaded and shares nothing with the caller's Go
 // runtime: between clone3 and execve the only safe actions are raw syscalls,
 // so every pointer the child touches (argv0, argv, env, dir) is marshaled to
 // NUL-terminated bytes before the fork, and the child body is raw syscalls
 // only. This is the same shape the W0-8 probes measured end to end.
-func SpawnIntoCgroup(cgDirFD uintptr, argv0 string, argv []string, env []string, dir string, newPgroup bool, stdin, stdout, stderr *os.File) (int, error) {
+func SpawnIntoCgroup(cgDirFD uintptr, argv0 string, argv []string, env []string, opts SpawnOptions) (int, error) {
 	if len(argv) == 0 {
 		return -1, fmt.Errorf("empty argv")
 	}
@@ -85,8 +114,8 @@ func SpawnIntoCgroup(cgDirFD uintptr, argv0 string, argv []string, env []string,
 		return -1, fmt.Errorf("env: %w", err)
 	}
 	var dirp *byte
-	if dir != "" {
-		dirb, derr := syscall.ByteSliceFromString(dir)
+	if opts.Dir != "" {
+		dirb, derr := syscall.ByteSliceFromString(opts.Dir)
 		if derr != nil {
 			return -1, fmt.Errorf("dir: %w", derr)
 		}
@@ -102,9 +131,14 @@ func SpawnIntoCgroup(cgDirFD uintptr, argv0 string, argv []string, env []string,
 			dups = append(dups, dupPlan{from: uint64(f.Fd()), to: to})
 		}
 	}
-	mapStd(stdin, 0)
-	mapStd(stdout, 1)
-	mapStd(stderr, 2)
+	mapStd(opts.Stdin, 0)
+	mapStd(opts.Stdout, 1)
+	mapStd(opts.Stderr, 2)
+	for _, d := range opts.ExtraDups {
+		if d.From != nil {
+			dups = append(dups, dupPlan{from: uint64(d.From.Fd()), to: d.To})
+		}
+	}
 
 	// Lock the thread: clone3 must not run on a thread the runtime moves
 	// between, and the child inherits only this thread.
@@ -134,7 +168,13 @@ func SpawnIntoCgroup(cgDirFD uintptr, argv0 string, argv []string, env []string,
 				syscall.RawSyscall(syscall.SYS_DUP2, uintptr(d.from), uintptr(d.to), 0)
 			}
 		}
-		if newPgroup {
+		switch {
+		case opts.Setsid:
+			// Own session, no controlling terminal, fresh process group
+			// (setsid(2) fails only for a group leader, and a clone3 child is
+			// not one: its pgid is still the caller's).
+			syscall.RawSyscall(syscall.SYS_SETSID, 0, 0, 0)
+		case opts.NewPgroup:
 			// Own process group: the supervisor's cancel/timeout escalation
 			// kills -pgid, which must not reach the supervisor itself.
 			syscall.RawSyscall(syscall.SYS_SETPGID, 0, 0, 0)

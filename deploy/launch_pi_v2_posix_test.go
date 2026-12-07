@@ -4,6 +4,7 @@ package deploy_test
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -392,15 +393,28 @@ func TestLauncherMountsManifestAndWrapper(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		`"mounts":[`,
-		`"id":"docs"`,
 		`"read_only":true,"min_access":"read-only"`,
-		`"id":"build"`,
 		`"read_only":false,"min_access":"workspace-write"`,
 	} {
 		if !strings.Contains(string(manifest), want) {
 			t.Fatalf("manifest missing %s: %s", want, manifest)
 		}
+	}
+	// A substring check alone once let an invalid array body (a stray
+	// sentinel token) through; parse the manifest for real.
+	var parsed struct {
+		Mounts []struct {
+			ID        string `json:"id"`
+			HostPath  string `json:"host_path"`
+			ReadOnly  bool   `json:"read_only"`
+			MinAccess string `json:"min_access"`
+		} `json:"mounts"`
+	}
+	if err := json.Unmarshal(manifest, &parsed); err != nil {
+		t.Fatalf("manifest is not valid JSON: %v: %s", err, manifest)
+	}
+	if len(parsed.Mounts) != 2 || parsed.Mounts[0].ID != "docs" || parsed.Mounts[1].ID != "build" {
+		t.Fatalf("mounts parse = %+v", parsed.Mounts)
 	}
 	wrapper, err := os.ReadFile(filepath.Join(control2, "stage", "bin", "agy-wrapped"))
 	if err != nil {

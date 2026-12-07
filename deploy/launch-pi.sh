@@ -112,6 +112,7 @@ MOUNT_HOSTS=""
 MOUNT_ROS=""
 MOUNT_MINACC=""
 MOUNT_JSON="BEGIN"
+MOUNT_BODY=""
 MOUNT_OUTER_BINDS=""
 if [ -n "$PI_MOUNTS" ]; then
     seen_mount_ids=" "
@@ -172,9 +173,14 @@ MOUNTROWS
         ro=$(eval "echo \$MOUNT_ROS" | cut -d' ' -f$i)
         minacc=$(eval "echo \$MOUNT_MINACC" | cut -d' ' -f$i)
         [ -n "$host" ] && [ -n "$ro" ] && [ -n "$minacc" ] || die "internal mount parse error"
-        if [ "$first" = y ]; then first=n; else MOUNT_JSON="$MOUNT_JSON,"; fi
-        MOUNT_JSON="$MOUNT_JSON{\"id\":\"$id\",\"host_path\":\"$host\",\"read_only\":$([ "$ro" = ro ] && echo true || echo false),\"min_access\":\"$minacc\"}"
+        if [ "$first" = y ]; then first=n; else MOUNT_BODY="$MOUNT_BODY,"; fi
+        MOUNT_BODY="$MOUNT_BODY{\"id\":\"$id\",\"host_path\":\"$host\",\"read_only\":$([ "$ro" = ro ] && echo true || echo false),\"min_access\":\"$minacc\"}"
     done
+    # Publish the array only when rows were parsed; the BEGIN sentinel means
+    # "no mounts" everywhere downstream (manifest emission and epoch input).
+    if [ -n "$MOUNT_BODY" ]; then
+        MOUNT_JSON="$MOUNT_BODY"
+    fi
 fi
 if [ -n "$PI_MOUNTS" ] && [ "$PI_WORKSPACE_KIND" = snapshot ]; then
     die "PI_MOUNTS requires a copy or live workspace; a snapshot instance serves no writable tree to mount beside"

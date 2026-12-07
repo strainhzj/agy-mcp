@@ -230,6 +230,11 @@ type Policy struct {
 	WorkspaceKind  WorkspaceKind
 	AccessCeiling  AccessLevel
 	WorkspaceEpoch string
+	// Mounts carries the manifest's extra directories (W2). Empty is the
+	// normal shape; admission resolves caller paths against these entries and
+	// the mount matrix (design section 3.2) bounds what each access level
+	// sees.
+	Mounts []Mount
 	// TrustedGitPath is the absolute control-plane Git binary used by the
 	// trusted export pipeline (AGY_MCP_GIT_BIN). It is required for writable
 	// instances and never enters the worker environment.
@@ -533,6 +538,12 @@ func resolveExistingDir(raw string) (string, error) {
 // worker-view path, so meta.json, the request key and agy's --add-dir all
 // carry the neutral spelling rather than a host path.
 func (p Policy) CheckDir(raw string) (string, error) {
+	return p.CheckDirFor(raw, p.AccessCeiling)
+}
+
+// CheckDirFor validates cwd for one resolved access level so a W2 mount's
+// min_access is judged against the job's access, not the deployment ceiling.
+func (p Policy) CheckDirFor(raw string, access AccessLevel) (string, error) {
 	if len(p.AllowedRoots) == 0 {
 		return "", nil
 	}
@@ -543,7 +554,7 @@ func (p Policy) CheckDir(raw string) (string, error) {
 		return "", fmt.Errorf("cwd is required: no default working directory is configured on this server")
 	}
 	if p.Protected() {
-		return p.checkWorkerPath(raw)
+		return p.checkWorkerPathFor(raw, access)
 	}
 	resolved, err := resolveExistingDir(raw)
 	if err != nil {
@@ -572,7 +583,24 @@ func (p Policy) workerView() bool {
 // resolved, which is precisely the escape the symlink-first rule exists to
 // catch. joinAsWritten concatenates without cleaning, so the kernel resolves
 // ".." from the link's target and EvalSymlinks sees the real path.
-func (p Policy) checkWorkerPath(raw string) (string, error) {
+// checkWorkerPathFor maps and validates a worker-view path (cwd or a dirs
+// entry) for one resolved access level. The main workspace mapping is tried
+// first; a W2 mount mapping is second and additionally passes the mount
+// matrix (min_access). Every refusal names the boundary the path crossed.
+func (p Policy) checkWorkerPathFor(raw string, access AccessLevel) (string, error) {
+	if mount, host, ok := p.mountForWorkerPath(raw); ok {
+		if !mountAdmits(mount, access) {
+			return "", fmt.Errorf("path %q is inside mount %q whose min_access %q does not admit %s", raw, mount.ID, string(mount.MinAccess), string(access))
+		}
+		resolved, err := resolveExistingDir(host)
+		if err != nil {
+			return "", fmt.Errorf("resolve path %q: %w", raw, err)
+		}
+		if !containedInDir(mount.HostPath, resolved) {
+			return "", fmt.Errorf("path %q resolves to %s, outside mount %q", raw, resolved, mount.ID)
+		}
+		return raw, nil
+	}
 	host, ok := p.mapWorkerPath(raw)
 	if !ok {
 		return "", fmt.Errorf("cwd %q is not inside the worker mount %s", raw, p.WorkerMount)
@@ -585,6 +613,19 @@ func (p Policy) checkWorkerPath(raw string) (string, error) {
 		return "", fmt.Errorf("cwd %q resolves outside the project snapshot this server serves", raw)
 	}
 	return p.workerViewPath(resolved)
+}
+
+// containedInDir reports whether resolved lies within dir (or equals it).
+func containedInDir(dir, resolved string) bool {
+	rel, err := filepath.Rel(dir, resolved)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func (p Policy) checkWorkerPath(raw string) (string, error) {
+	return p.checkWorkerPathFor(raw, p.AccessCeiling)
 }
 
 // HostPathForWorkerView maps a worker-view path (/workspace/...) back onto
@@ -623,6 +664,46 @@ func (p Policy) mapWorkerPath(raw string) (string, bool) {
 		return "", false
 	}
 	return joinAsWritten(p.SnapshotRoot, raw[len(mount):]), true
+}
+
+// mountForWorkerPath resolves a worker-view path that names a W2 mount (or a
+// path inside one). It reports the mount and the host path. The main
+// workspace mapping takes precedence: /workspace is never a mount path.
+func (p Policy) mountForWorkerPath(raw string) (Mount, string, bool) {
+	if len(p.Mounts) == 0 {
+		return Mount{}, "", false
+	}
+	for _, mount := range p.Mounts {
+		base := mount.WorkerPath()
+		if raw == base {
+			return mount, mount.HostPath, true
+		}
+		if strings.HasPrefix(raw, base+"/") {
+			return mount, joinAsWritten(mount.HostPath, raw[len(base):]), true
+		}
+	}
+	return Mount{}, "", false
+}
+
+// mountAdmits reports whether the mount's min_access grants this access
+// level. The access ladder is read-only < workspace-write < ops.
+func mountAdmits(mount Mount, access AccessLevel) bool {
+	return accessLevelRank(access) >= accessLevelRank(mount.MinAccess)
+}
+
+// accessLevelRank orders the access ladder; unknown values rank lowest so an
+// unresolved level can never widen a mount.
+func accessLevelRank(a AccessLevel) int {
+	switch a {
+	case AccessReadOnly:
+		return 1
+	case AccessWorkspaceWrite:
+		return 2
+	case AccessOps:
+		return 3
+	default:
+		return 0
+	}
 }
 
 // containedInSnapshot reports whether a host path lies under the snapshot
@@ -699,6 +780,12 @@ func (p Policy) contained(abs string) bool {
 // joined to the (worker-view) cwd as written, and the values written back are
 // worker-view paths.
 func (p Policy) CheckExtraDirs(cwd string, dirs []string) ([]string, error) {
+	return p.CheckExtraDirsFor(cwd, dirs, p.AccessCeiling)
+}
+
+// CheckExtraDirsFor validates dirs for one resolved access level so a W2
+// mount's min_access is judged against the job's access, not the ceiling.
+func (p Policy) CheckExtraDirsFor(cwd string, dirs []string, access AccessLevel) ([]string, error) {
 	if len(p.AllowedRoots) == 0 {
 		return dirs, nil
 	}
@@ -718,7 +805,7 @@ func (p Policy) CheckExtraDirs(cwd string, dirs []string) ([]string, error) {
 			raw = joinAsWritten(cwd, d)
 		}
 		if p.workerView() {
-			resolved, err := p.checkWorkerPath(raw)
+			resolved, err := p.checkWorkerPathFor(raw, access)
 			if err != nil {
 				return nil, fmt.Errorf("dirs entry %q: %w", d, err)
 			}

@@ -756,12 +756,18 @@ func (m *Manager) normalizeRequest(req StartRequest) (StartRequest, error) {
 		req.Sandbox = true
 	}
 	if p.Restricted() {
-		cwd, err := p.CheckDir(req.Cwd)
+		// The resolved access (not the ceiling) decides which W2 mounts this
+		// request sees, so the access resolution above must already have run.
+		resolvedAccess := p.AccessCeiling
+		if req.accessResolved != "" {
+			resolvedAccess = policy.AccessLevel(req.accessResolved)
+		}
+		cwd, err := p.CheckDirFor(req.Cwd, resolvedAccess)
 		if err != nil {
 			return StartRequest{}, err
 		}
 		req.Cwd = cwd
-		dirs, err := p.CheckExtraDirs(req.Cwd, req.Dirs)
+		dirs, err := p.CheckExtraDirsFor(req.Cwd, req.Dirs, resolvedAccess)
 		if err != nil {
 			return StartRequest{}, err
 		}

@@ -102,6 +102,71 @@ PI_GOCACHE_SIZE="${PI_GOCACHE_SIZE:-512MiB}"
 PI_WORKSPACE_MIN_FREE="${PI_WORKSPACE_MIN_FREE:-1073741824}"
 PI_OPSD_SOCKET="${PI_OPSD_SOCKET:-}"
 case "$PI_WORKSPACE_KIND" in snapshot|copy|live) ;; *) die "PI_WORKSPACE_KIND must be snapshot, copy or live" ;; esac
+# W2 extra mounts. PI_MOUNTS is a semicolon-separated list of
+# id:host_path:read_only:min_access rows (read_only = ro|rw; min_access =
+# read-only|workspace-write|ops). One canonical spelling keeps the manifest
+# JSON, the epoch input and the wrapper mounts derived from one source.
+PI_MOUNTS="${PI_MOUNTS:-}"
+MOUNT_IDS=""
+MOUNT_HOSTS=""
+MOUNT_ROS=""
+MOUNT_MINACC=""
+MOUNT_JSON="BEGIN"
+if [ -n "$PI_MOUNTS" ]; then
+    seen_mount_ids=" "
+    seen_mount_paths=" "
+    row=0
+    while IFS= read -r spec; do
+        [ -n "$spec" ] || continue
+        row=$((row+1))
+        id=${spec%%:*}
+        rest=${spec#*:}
+        host=${rest%%:*}
+        rest2=${rest#*:}
+        ro=${rest2%%:*}
+        minacc=${rest2#*:}
+        [ "$id" != "$spec" ] || die "PI_MOUNTS row $row: want id:host_path:read_only:min_access"
+        [ "$rest2" != "$rest2#*" ] || true
+        case "$rest2" in *:*) ;; *) die "PI_MOUNTS row $row ($id): want id:host_path:read_only:min_access" ;; esac
+        case "$id" in [a-z0-9]*) [ ${#id} -le 32 ] || die "PI_MOUNTS row $row: id too long" ;;
+            *) die "PI_MOUNTS row $row: id '$id' must match [a-z0-9][a-z0-9._-]{0,31}" ;; esac
+        case "$id" in *[!a-z0-9._-]*) die "PI_MOUNTS row $row: id '$id' has forbidden characters" ;; esac
+        case "$host" in /*) ;; *) die "PI_MOUNTS row $row ($id): host_path must be absolute" ;; esac
+        case "$ro" in ro|rw) ;; *) die "PI_MOUNTS row $row ($id): read_only must be ro or rw" ;; esac
+        case "$minacc" in read-only|workspace-write|ops) ;; *) die "PI_MOUNTS row $row ($id): min_access must be read-only, workspace-write or ops" ;; esac
+        if [ "$ro" = ro ] && [ "$minacc" != read-only ]; then
+            die "PI_MOUNTS row $row ($id): read_only with min_access $minacc is contradictory"
+        fi
+        case "$seen_mount_ids" in *" $id "*) die "PI_MOUNTS row $row: duplicate id $id" ;; esac
+        seen_mount_ids="$seen_mount_ids$id "
+        host_canon=$(cd "$host" 2>/dev/null && pwd -P) || die "PI_MOUNTS row $row ($id): host_path $host does not exist"
+        case "$seen_mount_paths" in *" $host_canon "*) die "PI_MOUNTS row $row: duplicate host_path $host_canon" ;; esac
+        seen_mount_paths="$seen_mount_paths$host_canon "
+        case "$PI_SNAPSHOT_DIR/|" in "$host_canon/|"*) die "PI_MOUNTS row $row ($id): host_path nests the served workspace" ;; esac
+        case "$host_canon/|" in "$PI_SNAPSHOT_DIR/|"*) die "PI_MOUNTS row $row ($id): host_path is inside the served workspace" ;; esac
+        for other in $MOUNT_HOSTS; do
+            case "$other/|" in "$host_canon/|"*) die "PI_MOUNTS row $row ($id): host_path nests mount $other" ;; esac
+            case "$host_canon/|" in "$other/|"*) die "PI_MOUNTS row $row ($id): host_path inside mount $other" ;; esac
+        done
+        MOUNT_IDS="$MOUNT_IDS $id"
+        MOUNT_HOSTS="$MOUNT_HOSTS $host_canon"
+        MOUNT_ROS="$MOUNT_ROS $ro"
+        MOUNT_MINACC="$MOUNT_MINACC $minacc"
+    done <<MOUNTROWS
+$(printf '%s\n' "$PI_MOUNTS" | tr ';' '\n')
+MOUNTROWS
+    first=y
+    i=0
+    for id in $MOUNT_IDS; do
+        i=$((i+1))
+        host=$(eval "echo \$MOUNT_HOSTS" | cut -d' ' -f$i)
+        ro=$(eval "echo \$MOUNT_ROS" | cut -d' ' -f$i)
+        minacc=$(eval "echo \$MOUNT_MINACC" | cut -d' ' -f$i)
+        [ -n "$host" ] && [ -n "$ro" ] && [ -n "$minacc" ] || die "internal mount parse error"
+        if [ "$first" = y ]; then first=n; else MOUNT_JSON="$MOUNT_JSON,"; fi
+        MOUNT_JSON="$MOUNT_JSON{\"id\":\"$id\",\"host_path\":\"$host\",\"read_only\":$([ "$ro" = ro ] && echo true || echo false),\"min_access\":\"$minacc\"}"
+    done
+fi
 case "$PI_ACCESS_CEILING" in read-only|workspace-write|ops) ;; *) die "PI_ACCESS_CEILING must be read-only, workspace-write or ops" ;; esac
 if [ "$PI_WORKSPACE_KIND" = snapshot ] && [ "$PI_ACCESS_CEILING" != read-only ]; then
     die "a snapshot workspace is always read-only"
@@ -403,7 +468,7 @@ else
         chmod 600 "$epoch_nonce_file"
     fi
     epoch_nonce=$(cat "$epoch_nonce_file")
-    PI_WORKSPACE_EPOCH="sha256:$(printf '%s' "$PI_PROJECT_ID|$PI_WORKSPACE_KIND|$PI_SNAPSHOT_DIR|$PI_ACCESS_CEILING|$epoch_nonce" | sha256sum | cut -d' ' -f1)"
+    PI_WORKSPACE_EPOCH="sha256:$(printf '%s' "$PI_PROJECT_ID|$PI_WORKSPACE_KIND|$PI_SNAPSHOT_DIR|$PI_ACCESS_CEILING|$MOUNT_JSON|$epoch_nonce" | sha256sum | cut -d' ' -f1)"
     PI_RECORD_CONTRACT=2
 fi
 
@@ -529,9 +594,15 @@ if [ "$PI_WORKSPACE_KIND" = snapshot ]; then
     printf '{"schema_version":1,"project_id":"%s","snapshot_root":"%s","snapshot_fingerprint":"%s","worker_mount":"/workspace","read_only":true}\n' \
         "$PI_PROJECT_ID" "$PI_SNAPSHOT_MOUNT" "$PI_SNAPSHOT_FINGERPRINT" > "$manifest_tmp"
 else
-    printf '{"schema_version":2,"project_id":"%s","snapshot_root":"%s","snapshot_fingerprint":"%s","worker_mount":"/workspace","read_only":true,"workspace_kind":"%s","access_ceiling":"%s","workspace_epoch":"%s"}\n' \
-        "$PI_PROJECT_ID" "$PI_SNAPSHOT_MOUNT" "$PI_SNAPSHOT_FINGERPRINT" \
-        "$PI_WORKSPACE_KIND" "$PI_ACCESS_CEILING" "$PI_WORKSPACE_EPOCH" > "$manifest_tmp"
+    if [ "$MOUNT_JSON" = BEGIN ]; then
+        printf '{"schema_version":2,"project_id":"%s","snapshot_root":"%s","snapshot_fingerprint":"%s","worker_mount":"/workspace","read_only":true,"workspace_kind":"%s","access_ceiling":"%s","workspace_epoch":"%s"}\n' \
+            "$PI_PROJECT_ID" "$PI_SNAPSHOT_MOUNT" "$PI_SNAPSHOT_FINGERPRINT" \
+            "$PI_WORKSPACE_KIND" "$PI_ACCESS_CEILING" "$PI_WORKSPACE_EPOCH" > "$manifest_tmp"
+    else
+        printf '{"schema_version":2,"project_id":"%s","snapshot_root":"%s","snapshot_fingerprint":"%s","worker_mount":"/workspace","read_only":true,"workspace_kind":"%s","access_ceiling":"%s","workspace_epoch":"%s","mounts":[%s]}\n' \
+            "$PI_PROJECT_ID" "$PI_SNAPSHOT_MOUNT" "$PI_SNAPSHOT_FINGERPRINT" \
+            "$PI_WORKSPACE_KIND" "$PI_ACCESS_CEILING" "$PI_WORKSPACE_EPOCH" "$MOUNT_JSON" > "$manifest_tmp"
+    fi
 fi
 if [ -s "$manifest_file" ] && ! cmp -s "$manifest_tmp" "$manifest_file"; then
     die "control dir $PI_CONTROL_DIR holds a manifest for another project or snapshot; use a fresh control dir for a new deployment"
@@ -671,6 +742,17 @@ chmod 555 "$stage/bin/agy-mcp"
         printf '  --ro-bind /stage/hooks /workspace/.agents \\\n'
         printf '  --ro-bind /stage/git-config /workspace/.git/config \\\n'
         printf '  --ro-bind /stage/git-hooks /workspace/.git/hooks \\\n'
+        mount_idx=0
+        for mount_id in $MOUNT_IDS; do
+            mount_idx=$((mount_idx+1))
+            host=$(printf '%s\n' $MOUNT_HOSTS | sed -n "${mount_idx}p")
+            ro=$(printf '%s\n' $MOUNT_ROS | sed -n "${mount_idx}p")
+            if [ "$ro" = ro ]; then
+                printf '  --ro-bind %s /mounts/%s \\\n' "$host" "$mount_id"
+            else
+                printf '  --bind %s /mounts/%s \\\n' "$host" "$mount_id"
+            fi
+        done
         printf '  --size %s --tmpfs /gocache \\\n' "$PI_GOCACHE_BYTES"
         printf '  --setenv GOPROXY off \\\n'
         printf '  --setenv GOSUMDB off \\\n'

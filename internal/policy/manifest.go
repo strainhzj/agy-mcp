@@ -40,8 +40,8 @@ const (
 // is the read-only staged copy the v1 contract serves; copy is the isolated
 // writable copy a job round writes into (the W1 default for write instances);
 // live is the real project directory behind the section 4.0 trust boundary
-// (W2; the parser accepts the spelling but the startup gate refuses a live
-// instance until W2 delivers its checks).
+// (delivered with W2: the launcher performs the full source checks and the
+// server relies on them plus its own startup gate).
 type WorkspaceKind string
 
 const (
@@ -49,6 +49,51 @@ const (
 	WorkspaceKindCopy     WorkspaceKind = "copy"
 	WorkspaceKindLive     WorkspaceKind = "live"
 )
+
+// MountIDPattern bounds a mount id to characters the launcher can bake into
+// generated scripts and mount paths without quoting surprises.
+var MountIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
+
+// Mount is one extra directory the deployment grants the worker beyond the
+// main workspace (design section 4.1). The worker-view path is derived, never
+// configured: it is always /mounts/<id>.
+type Mount struct {
+	// ID is the deployment-assigned mount name.
+	ID string `json:"id"`
+	// HostPath is the absolute host directory backing the mount.
+	HostPath string `json:"host_path"`
+	// ReadOnly forces a read-only bind regardless of the job access level.
+	ReadOnly bool `json:"read_only"`
+	// MinAccess is the lowest access level that sees this mount at all.
+	MinAccess AccessLevel `json:"min_access"`
+}
+
+// WorkerPath returns the fixed worker-view mount point for this mount.
+func (m Mount) WorkerPath() string { return "/mounts/" + m.ID }
+
+// Validate checks one mount entry. Every failure names the mount so a
+// multi-mount manifest is debuggable from the error alone.
+func (m Mount) Validate() error {
+	if !MountIDPattern.MatchString(m.ID) {
+		return fmt.Errorf("mount %q: id must match %s", m.ID, MountIDPattern)
+	}
+	if !filepath.IsAbs(m.HostPath) {
+		return fmt.Errorf("mount %q: host_path %q must be absolute", m.ID, m.HostPath)
+	}
+	if strings.ContainsAny(m.HostPath, "\x00\r\n") {
+		return fmt.Errorf("mount %q: host_path contains control characters", m.ID)
+	}
+	switch m.MinAccess {
+	case AccessReadOnly, AccessWorkspaceWrite, AccessOps:
+	default:
+		return fmt.Errorf("mount %q: min_access %q must be one of read-only, workspace-write, ops", m.ID, string(m.MinAccess))
+	}
+	if m.ReadOnly && m.MinAccess != AccessReadOnly {
+		return fmt.Errorf("mount %q: read_only with min_access %q is contradictory; a read-only mount admits read-only jobs", m.ID, string(m.MinAccess))
+	}
+	return nil
+
+}
 
 // WorkerMountPath is the neutral, worker-view mount point a protected
 // instance serves its project snapshot at. It is fixed by the profile, not
@@ -74,10 +119,11 @@ var manifestFields = []string{
 // manifestFieldsV2 extends the v1 set with the writable-instance fields. A
 // v2 manifest must carry workspace_kind and access_ceiling; workspace_epoch
 // is required only for copy and live (the snapshot epoch is the snapshot
-// fingerprint, so the field would repeat it). mounts[] arrives with W2 and is
-// an unknown field until then: a W1 build reading a W2 manifest fails closed.
+// fingerprint, so the field would repeat it), plus the optional mounts array
+// (W2). A build without mount support refuses the field as unknown, so an
+// older server never serves a newer manifest shape.
 var manifestFieldsV2 = append(append([]string{}, manifestFields...),
-	"workspace_kind", "access_ceiling", "workspace_epoch")
+	"workspace_kind", "access_ceiling", "workspace_epoch", "mounts")
 
 // projectIDPattern bounds a project id to characters the launcher can bake
 // into generated scripts and JSON without quoting surprises. It is the same
@@ -119,6 +165,10 @@ type ProjectManifest struct {
 	// snapshot instance is always read-only; copy and live may carry any of
 	// the three levels.
 	AccessCeiling AccessLevel `json:"access_ceiling"`
+	// Mounts are the optional extra directories (W2). Empty is the normal
+	// shape; entries must be unique by id and host path and must not overlap
+	// the main workspace or each other.
+	Mounts []Mount `json:"mounts,omitempty"`
 	// WorkspaceEpoch identifies one writable generation ("sha256:<64 hex>").
 	// For snapshot it is the snapshot fingerprint; for copy and live the
 	// launcher derives it from project, kind, directory, ceiling and a nonce
@@ -185,6 +235,9 @@ func LoadProjectManifest(path string) (ProjectManifest, error) {
 		known[name] = true
 		required[name] = true
 	}
+	// mounts is optional at every version: absence is the normal shape, and
+	// presence is validated as a whole array after decode.
+	delete(required, "mounts")
 	if version == ManifestSchemaVersion {
 		delete(required, "workspace_kind")
 		delete(required, "access_ceiling")
@@ -210,7 +263,9 @@ func LoadProjectManifest(path string) (ProjectManifest, error) {
 		}
 	}
 	var m ProjectManifest
-	if err := json.Unmarshal(data, &m); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&m); err != nil {
 		return ProjectManifest{}, fmt.Errorf("project manifest %s: %w", path, err)
 	}
 	if version == ManifestSchemaVersion {
@@ -227,7 +282,60 @@ func LoadProjectManifest(path string) (ProjectManifest, error) {
 	if err := m.validate(version); err != nil {
 		return ProjectManifest{}, fmt.Errorf("project manifest %s: %w", path, err)
 	}
+	if err := m.validateMounts(); err != nil {
+		return ProjectManifest{}, fmt.Errorf("project manifest %s: %w", path, err)
+	}
 	return m, nil
+}
+
+// validateMounts enforces the W2 mounts contract (design section 4.1): every
+// entry self-validates, ids and host paths are unique, and no mount overlaps
+// the main workspace or another mount. Path identity is judged on the
+// canonical host path so a bind-style alias cannot smuggle a second view of
+// the same tree past the overlap rules.
+func (m *ProjectManifest) validateMounts() error {
+	if len(m.Mounts) == 0 {
+		return nil
+	}
+	if len(m.Mounts) > 16 {
+		return fmt.Errorf("declares %d mounts; the contract allows at most 16", len(m.Mounts))
+	}
+	root, err := m.SnapshotRootCanonical()
+	if err != nil {
+		return err
+	}
+	seenID := map[string]bool{}
+	seenPath := map[string]string{}
+	canonical := make([]string, len(m.Mounts))
+	for i, mount := range m.Mounts {
+		if err := mount.Validate(); err != nil {
+			return err
+		}
+		if seenID[mount.ID] {
+			return fmt.Errorf("mount id %q is defined more than once", mount.ID)
+		}
+		seenID[mount.ID] = true
+		resolved, err := filepath.Abs(mount.HostPath)
+		if err != nil {
+			return fmt.Errorf("mount %q: resolve host_path: %w", mount.ID, err)
+		}
+		if resolved == root || withinDir(root, resolved) || withinDir(resolved, root) {
+			return fmt.Errorf("mount %q host_path %s overlaps the main workspace %s", mount.ID, resolved, root)
+		}
+		if other, clash := seenPath[resolved]; clash {
+			return fmt.Errorf("mount id %q and mount id %q share host_path %s", mount.ID, other, resolved)
+		}
+		seenPath[resolved] = mount.ID
+		canonical[i] = resolved
+	}
+	for i, mount := range m.Mounts {
+		for j := i + 1; j < len(m.Mounts); j++ {
+			if withinDir(canonical[i], canonical[j]) || withinDir(canonical[j], canonical[i]) {
+				return fmt.Errorf("mount %q and mount %q host paths nest; a mount must not contain another", mount.ID, m.Mounts[j].ID)
+			}
+		}
+	}
+	return nil
 }
 
 // manifestSchemaVersion reads the schema_version field ahead of the full
@@ -315,6 +423,17 @@ func (m ProjectManifest) validate(version int) error {
 		return fmt.Errorf("has workspace_epoch equal to snapshot_fingerprint for a %s instance; the launcher must derive a generation value", string(m.WorkspaceKind))
 	}
 	return nil
+}
+
+// withinDir reports whether path is dir itself or lies underneath it. Both
+// arguments must be absolute clean paths; the mount checks canonicalize
+// before calling.
+func withinDir(dir, path string) bool {
+	rel, err := filepath.Rel(dir, path)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, "../")
 }
 
 // decodeStrictObject decodes a JSON object into its raw fields, rejecting

@@ -324,3 +324,146 @@ func TestLauncherCopyReadOnlyOmitsWriteAdmissionEnvironment(t *testing.T) {
 		t.Fatalf("copy+RO manifest = %s (%v)", manifest, err)
 	}
 }
+
+func launcherFixtureEnvWithMounts(root, kind, access, mounts string) []string {
+	return append(launcherFixtureEnv(root, kind, access), "PI_MOUNTS="+mounts)
+}
+
+func TestLauncherMountsManifestAndWrapper(t *testing.T) {
+	control, _, stage := runLauncherFixtureWithAccess(t, "copy", "workspace-write")
+	root := filepath.Dir(control)
+	docs := filepath.Join(root, "docs")
+	build := filepath.Join(root, "build")
+	for _, dir := range []string{docs, build} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sentinel := filepath.Join(docs, "sentinel.txt")
+	if err := os.WriteFile(sentinel, []byte("docs"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Recompute PI_SNAPSHOT_DIR the way the fixture does: the fixture uses
+	// root/served. Re-running the launcher with mounts must preserve
+	// everything else.
+	env := launcherFixtureEnvWithMounts(root, "copy", "workspace-write",
+		"docs:"+docs+":ro:read-only;build:"+build+":rw:workspace-write")
+	for i, kv := range env {
+		if strings.HasPrefix(kv, "PI_SNAPSHOT_DIR=") {
+			env[i] = "PI_SNAPSHOT_DIR=" + filepath.Join(root, "served")
+		}
+	}
+	cmd := exec.Command("sh", "launch-pi.sh")
+	cmd.Dir = "."
+	cmd.Env = env
+	// The second run hits the launcher instance lock; run against a control
+	// dir copy instead by simulating a fresh deployment with the same tree.
+	control2 := filepath.Join(root, "control-mounts")
+	state2 := filepath.Join(root, "state-mounts")
+	if err := os.MkdirAll(filepath.Join(root, "served", ".agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(control2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i, kv := range env {
+		if strings.HasPrefix(kv, "PI_CONTROL_DIR="+filepath.Join(root, "control")) {
+			env[i] = "PI_CONTROL_DIR=" + control2
+		}
+		if strings.HasPrefix(kv, "PI_STATE_DIR="+filepath.Join(root, "state")) {
+			env[i] = "PI_STATE_DIR=" + state2
+		}
+		if strings.HasPrefix(kv, "AGY_MCP_OPS_ISSUED_FILE="+filepath.Join(root, "control", "interlock", "ops-issued")) {
+			env[i] = "AGY_MCP_OPS_ISSUED_FILE=" + filepath.Join(control2, "interlock", "ops-issued")
+		}
+		if strings.HasPrefix(kv, "FAKE_STAGE="+filepath.Join(root, "control", "stage")) {
+			env[i] = "FAKE_STAGE=" + filepath.Join(control2, "stage")
+		}
+		if strings.HasPrefix(kv, "FAKE_BWRAP_LOG="+filepath.Join(root, "bwrap.log")) {
+			env[i] = "FAKE_BWRAP_LOG=" + filepath.Join(root, "bwrap-mounts.log")
+		}
+	}
+	cmd.Env = env
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("mounts launcher: %v\n%s", err, out)
+	}
+	manifest, err := os.ReadFile(filepath.Join(control2, "project-manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`"mounts":[`,
+		`"id":"docs"`,
+		`"read_only":true,"min_access":"read-only"`,
+		`"id":"build"`,
+		`"read_only":false,"min_access":"workspace-write"`,
+	} {
+		if !strings.Contains(string(manifest), want) {
+			t.Fatalf("manifest missing %s: %s", want, manifest)
+		}
+	}
+	wrapper, err := os.ReadFile(filepath.Join(control2, "stage", "bin", "agy-wrapped"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(wrapper), "--ro-bind "+docs+" /mounts/docs") {
+		t.Fatalf("wrapper missing RO docs mount: %s", wrapper)
+	}
+	if !strings.Contains(string(wrapper), "--bind "+build+" /mounts/build") {
+		t.Fatalf("wrapper missing RW build mount: %s", wrapper)
+	}
+	_ = stage
+}
+
+func TestLauncherLiveWorkspaceNegativeControls(t *testing.T) {
+	control, _, _ := runLauncherFixtureWithAccess(t, "copy", "workspace-write")
+	root := filepath.Dir(control)
+
+	t.Run("hardlinked file", func(t *testing.T) {
+		src := filepath.Join(root, "live-src")
+		if err := os.MkdirAll(filepath.Join(src, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(src, ".git", "config"), []byte("[core]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(src, ".agents"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(src, "file.txt"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(filepath.Join(src, "file.txt"), filepath.Join(src, "alias.txt")); err != nil {
+			t.Fatal(err)
+		}
+		served := filepath.Join(root, "live-served")
+		if err := os.MkdirAll(filepath.Join(served, ".agents"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		env := launcherFixtureEnvWithMounts(root, "live", "workspace-write", "")
+		for i, kv := range env {
+			if strings.HasPrefix(kv, "PI_SNAPSHOT_DIR="+filepath.Join(root, "served")) {
+				env[i] = "PI_SNAPSHOT_DIR=" + filepath.Join(root, "live-served")
+			}
+			if strings.HasPrefix(kv, "PI_WORKSPACE_SRC="+filepath.Join(root, "source")) {
+				env[i] = "PI_WORKSPACE_SRC=" + src
+			}
+			if strings.HasPrefix(kv, "PI_CONTROL_DIR="+filepath.Join(root, "control")) {
+				env[i] = "PI_CONTROL_DIR=" + filepath.Join(root, "control-live")
+			}
+			if strings.HasPrefix(kv, "PI_STATE_DIR="+filepath.Join(root, "state")) {
+				env[i] = "PI_STATE_DIR=" + filepath.Join(root, "state-live")
+			}
+			if strings.HasPrefix(kv, "AGY_MCP_OPS_ISSUED_FILE="+filepath.Join(root, "control", "interlock", "ops-issued")) {
+				env[i] = "AGY_MCP_OPS_ISSUED_FILE=" + filepath.Join(root, "control-live", "interlock", "ops-issued")
+			}
+		}
+		cmd := exec.Command("sh", "launch-pi.sh")
+		cmd.Dir = "."
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "multiply-linked") {
+			t.Fatalf("live hard-link launcher = %v, %s", err, out)
+		}
+	})
+}

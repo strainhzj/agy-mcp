@@ -823,6 +823,7 @@ func loadProjectManifest(c *Config) error {
 	p.WorkspaceKind = m.WorkspaceKind
 	p.AccessCeiling = m.AccessCeiling
 	p.WorkspaceEpoch = m.WorkspaceEpoch
+	p.Mounts = m.Mounts
 	if p.AccessCeiling != policy.AccessReadOnly {
 		gitBin := os.Getenv(EnvGitBin)
 		if !filepath.IsAbs(gitBin) {

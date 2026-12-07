@@ -48,12 +48,6 @@ type TrustedGit struct {
 // and must name a directory. No source config, hooks, index, refs or reflog is
 // copied or executed.
 func InitPrivateGit(gitPath, controlDir, scratchHome, sourceGitDir string) (*TrustedGit, error) {
-	if gitPath == "" || !filepath.IsAbs(gitPath) {
-		return nil, fmt.Errorf("git path must be absolute")
-	}
-	if controlDir == "" || !filepath.IsAbs(controlDir) || scratchHome == "" || !filepath.IsAbs(scratchHome) {
-		return nil, fmt.Errorf("private gitdir and scratch home must be absolute paths")
-	}
 	source, err := filepath.EvalSymlinks(sourceGitDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve source gitdir: %w", err)
@@ -66,16 +60,8 @@ func InitPrivateGit(gitPath, controlDir, scratchHome, sourceGitDir string) (*Tru
 	if err != nil || !isDir(objects) {
 		return nil, fmt.Errorf("source gitdir has no readable objects directory")
 	}
-	if err := os.MkdirAll(controlDir, 0o700); err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(filepath.Join(controlDir, "objects", "info"), 0o700); err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(filepath.Join(controlDir, "refs"), 0o700); err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(scratchHome, 0o700); err != nil {
+	t, err := initPrivateLayout(gitPath, controlDir, scratchHome)
+	if err != nil {
 		return nil, err
 	}
 	// The source path is embedded in an alternates file, so newline would
@@ -85,6 +71,39 @@ func InitPrivateGit(gitPath, controlDir, scratchHome, sourceGitDir string) (*Tru
 		return nil, fmt.Errorf("source objects path contains a newline")
 	}
 	if err := os.WriteFile(filepath.Join(controlDir, "objects", "info", "alternates"), []byte(objects+"\n"), 0o600); err != nil {
+		return nil, err
+	}
+	return t, t.run(nil, "rev-parse", "--git-dir")
+}
+
+// InitEmptyPrivateGit creates a private repository with no alternate. It is
+// the restore side of the bundle drill: a successful restore must be
+// self-contained, not accidentally reading the source's object store.
+func InitEmptyPrivateGit(gitPath, controlDir, scratchHome string) (*TrustedGit, error) {
+	t, err := initPrivateLayout(gitPath, controlDir, scratchHome)
+	if err != nil {
+		return nil, err
+	}
+	if err := t.run(nil, "rev-parse", "--git-dir"); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+func initPrivateLayout(gitPath, controlDir, scratchHome string) (*TrustedGit, error) {
+	if gitPath == "" || !filepath.IsAbs(gitPath) {
+		return nil, fmt.Errorf("git path must be absolute")
+	}
+	if controlDir == "" || !filepath.IsAbs(controlDir) || scratchHome == "" || !filepath.IsAbs(scratchHome) {
+		return nil, fmt.Errorf("private gitdir and scratch home must be absolute paths")
+	}
+	if err := os.MkdirAll(filepath.Join(controlDir, "objects", "info"), 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Join(controlDir, "refs"), 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(scratchHome, 0o700); err != nil {
 		return nil, err
 	}
 	config := "[core]\n\trepositoryformatversion = 0\n\thooksPath = /dev/null\n\tfsmonitor = false\n\tlogAllRefUpdates = false\n[gc]\n\tauto = 0\n[fetch]\n\tfsckObjects = true\n[transfer]\n\tfsckObjects = true\n"
@@ -97,11 +116,7 @@ func InitPrivateGit(gitPath, controlDir, scratchHome, sourceGitDir string) (*Tru
 	// Use a separate index path so callers can install a byte-for-byte copy of
 	// the validated source index without modifying the private repository's
 	// default index.
-	t := &TrustedGit{git: gitPath, gitDir: controlDir, home: scratchHome, index: filepath.Join(controlDir, "export-index"), timeout: DefaultTimeout, maxOut: MaxOutputBytes}
-	if err := t.run(nil, "rev-parse", "--git-dir"); err != nil {
-		return nil, fmt.Errorf("initialize private gitdir: %w", err)
-	}
-	return t, nil
+	return &TrustedGit{git: gitPath, gitDir: controlDir, home: scratchHome, index: filepath.Join(controlDir, "export-index"), timeout: DefaultTimeout, maxOut: MaxOutputBytes}, nil
 }
 
 // SetIndex installs an already-validated index copy. The source index is never

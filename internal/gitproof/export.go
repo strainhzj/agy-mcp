@@ -24,6 +24,7 @@ type RefSnapshot struct {
 // files are refused.
 func ReadSourceRefs(sourceGitDir string) (RefSnapshot, error) {
 	snap := RefSnapshot{Refs: map[string]string{}}
+	symbolic := map[string]string{}
 	refsDir := filepath.Join(sourceGitDir, "refs")
 	if isDir(refsDir) {
 		err := filepath.WalkDir(refsDir, func(path string, entry os.DirEntry, walkErr error) error {
@@ -51,11 +52,20 @@ func ReadSourceRefs(sourceGitDir string) (RefSnapshot, error) {
 			if err != nil {
 				return err
 			}
-			oid := strings.TrimSpace(string(b))
-			if !oidPattern.MatchString(oid) {
-				return fmt.Errorf("source ref %s has an invalid object id", rel)
+			value := strings.TrimSpace(string(b))
+			ref := filepath.ToSlash(rel)
+			if strings.HasPrefix(value, "ref:") {
+				target := strings.TrimSpace(strings.TrimPrefix(value, "ref:"))
+				if !RefName(target) || !strings.HasPrefix(target, "refs/") {
+					return fmt.Errorf("source ref %s has an invalid symbolic target", ref)
+				}
+				symbolic[ref] = target
+				return nil
 			}
-			return addSnapshotRef(&snap, filepath.ToSlash(rel), oid)
+			if !oidPattern.MatchString(value) {
+				return fmt.Errorf("source ref %s has an invalid object id", ref)
+			}
+			return addSnapshotRef(&snap, ref, value)
 		})
 		if err != nil {
 			return RefSnapshot{}, err
@@ -71,6 +81,24 @@ func ReadSourceRefs(sourceGitDir string) (RefSnapshot, error) {
 		}
 	} else if !os.IsNotExist(err) {
 		return RefSnapshot{}, err
+	}
+	// Resolve non-HEAD symbolic refs after loose and packed refs are loaded.
+	for len(symbolic) != 0 {
+		progress := false
+		for ref, target := range symbolic {
+			oid, ok := snap.Refs[target]
+			if !ok {
+				continue
+			}
+			if err := addSnapshotRef(&snap, ref, oid); err != nil {
+				return RefSnapshot{}, err
+			}
+			delete(symbolic, ref)
+			progress = true
+		}
+		if !progress {
+			return RefSnapshot{}, fmt.Errorf("source symbolic refs are cyclic or point at missing refs")
+		}
 	}
 	symbol, oid, err := readSourceHEAD(sourceGitDir)
 	if err != nil {

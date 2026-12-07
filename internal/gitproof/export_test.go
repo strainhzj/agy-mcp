@@ -168,3 +168,25 @@ func TestReadPackedRefsRejectsMalformedLine(t *testing.T) {
 		t.Fatal("malformed packed refs accepted")
 	}
 }
+
+func TestReadSourceRefsResolvesRemoteHeadSymbolicRef(t *testing.T) {
+	_, source, sourceGit := proofRepo(t)
+	head := proofGit(t, source, "rev-parse", "HEAD")
+	remote := filepath.Join(sourceGit, "refs", "remotes", "origin")
+	if err := os.MkdirAll(remote, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(remote, "main"), []byte(head+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(remote, "HEAD"), []byte("ref: refs/remotes/origin/main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := ReadSourceRefs(sourceGit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Refs["refs/remotes/origin/HEAD"] != head {
+		t.Fatalf("symbolic remote HEAD = %+v", snap.Refs)
+	}
+}

@@ -34,16 +34,7 @@ func opsdMain(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "opsd secret: %v\n", err)
 		return 1
 	}
-	server, err := opsd.NewServer(opsd.Config{
-		InstanceID: cfg.InstanceID, LedgerDir: cfg.LedgerDir, Secret: secret,
-		ControlSocket: cfg.ControlSocket, JobSocketDir: cfg.JobSocketDir,
-		HistoryDir:      cfg.HistoryDir,
-		OpsIssuedMarker: cfg.OpsIssuedMarker,
-		DomainEmpty:     func() (bool, error) { return opsd.CgroupDomainEmpty(cfg.DomainCgroup) },
-		JobDomainEmpty: func(jobID string) (bool, error) {
-			return opsd.CgroupDomainEmpty(filepath.Join(cfg.DomainCgroup, jobID))
-		},
-	})
+	server, err := opsd.NewServer(opsdServerConfig(cfg, secret))
 	if err != nil {
 		fmt.Fprintf(stderr, "opsd: %v\n", err)
 		return 1
@@ -56,4 +47,19 @@ func opsdMain(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stdout, "opsd stopped")
 	return 0
+}
+
+// opsdServerConfig maps the validated file config to the server config. Keeping
+// the mapping pure makes the security-critical marker and per-job checker wiring
+// testable without starting sockets.
+func opsdServerConfig(cfg opsd.FileConfig, secret []byte) opsd.Config {
+	return opsd.Config{
+		InstanceID: cfg.InstanceID, LedgerDir: cfg.LedgerDir, Secret: secret,
+		ControlSocket: cfg.ControlSocket, JobSocketDir: cfg.JobSocketDir,
+		HistoryDir: cfg.HistoryDir, OpsIssuedMarker: cfg.OpsIssuedMarker,
+		DomainEmpty: func() (bool, error) { return opsd.CgroupDomainEmpty(cfg.DomainCgroup) },
+		JobDomainEmpty: func(jobID string) (bool, error) {
+			return opsd.CgroupDomainEmpty(filepath.Join(cfg.DomainCgroup, jobID))
+		},
+	}
 }

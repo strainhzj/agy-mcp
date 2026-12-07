@@ -137,6 +137,10 @@ func TestLauncherV2CopyManifestAndWrapper(t *testing.T) {
 			t.Fatalf("wrapper missing %q", want)
 		}
 	}
+	outer, err := os.ReadFile(filepath.Join(filepath.Dir(control), "bwrap.log"))
+	if err != nil || !strings.Contains(string(outer), "--bind "+served+" /snapshot") {
+		t.Fatalf("outer workspace bind is not RW: %q (%v)", outer, err)
+	}
 }
 
 func TestLauncherV1KeepsReadOnlyWrapperShape(t *testing.T) {

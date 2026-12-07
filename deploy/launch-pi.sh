@@ -869,6 +869,10 @@ CG_BIND=""
 if [ -n "$PI_CGROUP" ]; then
     CG_BIND="--bind $PI_CGROUP /cgroup"
 fi
+WORKSPACE_BIND="--ro-bind"
+if [ "$PI_WORKSPACE_KIND" != snapshot ]; then
+    WORKSPACE_BIND="--bind"
+fi
 INTERLOCK_BIND=""
 CGROUP_SELF_BIND=""
 if [ "$PI_WORKSPACE_KIND" != snapshot ]; then
@@ -910,7 +914,7 @@ exec "$PI_BWRAP" \
     --tmpfs /home \
     --tmpfs /run \
     --ro-bind-try /sys /sys \
-    --ro-bind "$PI_SNAPSHOT_DIR" "$PI_SNAPSHOT_MOUNT" \
+    $WORKSPACE_BIND "$PI_SNAPSHOT_DIR" "$PI_SNAPSHOT_MOUNT" \
     --bind "$PI_STATE_DIR" /state \
     $SESSION_OUT_TMPFS \
     --ro-bind "$stage" /stage \

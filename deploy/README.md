@@ -327,6 +327,26 @@ from read-only staged copies. Write workers receive a size-bounded `GOCACHE`
 and offline dependency settings. `PI_TOOLCHAIN_DIR` optionally mounts a
 read-only toolchain at `/opt/go`.
 
+A launcher holds an exclusive instance lock before workspace preflight,
+staging or probing. A competing launcher is refused without touching the live
+stage, and a populated delegated job cgroup is refused before staging. These
+are the W0-6b-2/b-3 cold-start gates.
+
+`w1-generation.sh` performs the same-instance generation transaction. Run it
+as root after all jobs have completion sentinels:
+
+```bash
+sudo ./deploy/w1-generation.sh --fresh-state
+sudo ./deploy/w1-generation.sh --downgrade-to-readonly
+```
+
+The first mode archives job state and rotates the workspace epoch while
+keeping the instance id. The second also lowers the access ceiling to
+read-only and stops opsd. Both back up the transaction set and automatically
+restore it on failure. `--fail-at N` injects a failure after checkpoint `N` for
+the W0-6c rollback oracle. `REPO`, `W1_ROOT`, `W1_UNIT` and `W1_OPS_UNIT` can
+point the script at an isolated fixture.
+
 The W1 minimal `agy-opsd` runs separately with an owner-only JSON config. Its
 ctl socket is mounted only into the control plane for ops-capable instances.
 W3 adds the systemd action whitelist and script execution domain. See

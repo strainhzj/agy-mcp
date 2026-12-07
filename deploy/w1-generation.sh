@@ -47,7 +47,27 @@ case "$FAIL_AT" in ''|*[!0-9]*) die "--fail-at must be a non-negative integer" ;
 if [ -d "$W/state/jobs" ]; then
     while IFS= read -r job; do
         [ -n "$job" ] || continue
-        [ -f "$job/exit_code" ] || die "job has no completion sentinel: $job"
+        if [ -f "$job/exit_code" ]; then
+            continue
+        fi
+        # A supervisor killed by restart has no sentinel, but manager recovery
+        # may already have written complete terminal audit evidence. That is a
+        # terminal job, not in-flight work, and is safe to archive (W0-6a-1).
+        if python3 - "$job" <<'PYRECOVERED'
+import json, os, sys
+job = sys.argv[1]
+try:
+    audit = json.load(open(os.path.join(job, "audit.json")))
+except (OSError, ValueError):
+    raise SystemExit(1)
+phases = set(audit.get("phases", []))
+receipt = os.path.join(job, "terminal", "receipt.json")
+raise SystemExit(0 if audit.get("audit_complete") is True and "terminal_captured" in phases and os.path.isfile(receipt) else 1)
+PYRECOVERED
+        then
+            continue
+        fi
+        die "job has no completion sentinel or recovered terminal evidence: $job"
     done <<JOBS
 $(find "$W/state/jobs" -mindepth 1 -maxdepth 1 -type d -print)
 JOBS

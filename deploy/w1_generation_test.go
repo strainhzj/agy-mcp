@@ -16,22 +16,24 @@ func TestW1GenerationRollbackAtEveryCheckpoint(t *testing.T) {
 		t.Run(string(rune('0'+checkpoint)), func(t *testing.T) {
 			repo := t.TempDir()
 			root := filepath.Join(repo, "run", "pi-review")
-			for _, dir := range []string{filepath.Join(root, "control"), filepath.Join(root, "state", "jobs", "j"), filepath.Join(repo, "run", "bin"), filepath.Join(repo, "deploy")} {
+			for _, dir := range []string{filepath.Join(root, "control"), filepath.Join(root, "state", "jobs", "j"), filepath.Join(root, "state", "jobs", "recovered", "terminal"), filepath.Join(repo, "run", "bin"), filepath.Join(repo, "deploy")} {
 				if err := os.MkdirAll(dir, 0o755); err != nil {
 					t.Fatal(err)
 				}
 			}
 			files := map[string]string{
-				filepath.Join(root, "pi.env"):                           "PI_ACCESS_CEILING=workspace-write\n",
-				filepath.Join(root, "control", "instance-id"):           "instance-a\n",
-				filepath.Join(root, "control", "workspace-epoch"):       "old-nonce\n",
-				filepath.Join(root, "control", "token"):                 "token\n",
-				filepath.Join(root, "control", "project-manifest.json"): `{"access_ceiling":"workspace-write","workspace_epoch":"sha256:old"}` + "\n",
-				filepath.Join(root, "state", "instance.json"):           `{"instance_id":"instance-a"}` + "\n",
-				filepath.Join(root, "state", "jobs", "j", "exit_code"):  "0\n",
-				filepath.Join(root, "opsd.json"):                        `{"instance_id":"instance-a"}` + "\n",
-				filepath.Join(repo, "run", "bin", "agy-mcp"):            "#!/bin/sh\nexit 0\n",
-				filepath.Join(repo, "deploy", "launch-pi.sh"):           "#!/bin/sh\nexit 0\n",
+				filepath.Join(root, "pi.env"):                                                 "PI_ACCESS_CEILING=workspace-write\n",
+				filepath.Join(root, "control", "instance-id"):                                 "instance-a\n",
+				filepath.Join(root, "control", "workspace-epoch"):                             "old-nonce\n",
+				filepath.Join(root, "control", "token"):                                       "token\n",
+				filepath.Join(root, "control", "project-manifest.json"):                       `{"access_ceiling":"workspace-write","workspace_epoch":"sha256:old"}` + "\n",
+				filepath.Join(root, "state", "instance.json"):                                 `{"instance_id":"instance-a"}` + "\n",
+				filepath.Join(root, "state", "jobs", "j", "exit_code"):                        "0\n",
+				filepath.Join(root, "state", "jobs", "recovered", "audit.json"):               `{"audit_complete":true,"phases":["terminal_captured"]}` + "\n",
+				filepath.Join(root, "state", "jobs", "recovered", "terminal", "receipt.json"): `{"ok":true}` + "\n",
+				filepath.Join(root, "opsd.json"):                                              `{"instance_id":"instance-a"}` + "\n",
+				filepath.Join(repo, "run", "bin", "agy-mcp"):                                  "#!/bin/sh\nexit 0\n",
+				filepath.Join(repo, "deploy", "launch-pi.sh"):                                 "#!/bin/sh\nexit 0\n",
 			}
 			for path, body := range files {
 				if err := os.WriteFile(path, []byte(body), 0o755); err != nil {

@@ -33,6 +33,8 @@ const (
 	checkJobsName         = "jobs"
 	checkADCEnvName       = "ADC sign-in env"
 	checkDecisionName     = "model decision"
+	checkWorkspaceName    = "writable workspace"
+	checkInterlockName    = "operations interlock"
 )
 
 // agy's own environment variables, read here only to spot setups that will not
@@ -124,6 +126,8 @@ func (m *Manager) Doctor(ctx context.Context) DoctorReport {
 		m.checkStateDir(),
 		m.checkConfigSources(),
 		m.checkPolicy(),
+		m.checkWorkspacePolicy(),
+		m.checkInterlock(),
 		m.checkDecision(ctx),
 		m.checkStaleJobs(),
 	}}
@@ -689,7 +693,10 @@ func policyUnrestricted(p policy.Policy, stateBudget int64, guard config.HTTPGua
 		p.MaxTimeout == 0 && len(p.AllowedModels) == 0 && len(p.AllowedAgents) == 0 &&
 		stateBudget == 0 && !guard.Limited() && sessionTTL == 0 &&
 		!p.DisableJSONSchema && !p.InlineJSONSchemaOnly && !p.DisableAgentSelection &&
-		!p.Mode.DisableClientMode && p.Mode.FixedMode == "" && len(p.AllowedHosts) == 0
+		!p.Mode.DisableClientMode && p.Mode.FixedMode == "" && len(p.AllowedHosts) == 0 &&
+		p.WorkspaceKind == "" && p.AccessCeiling == "" && p.WorkspaceEpoch == "" &&
+		p.TrustedGitPath == "" && p.OpsIssuedFile == "" && p.OpsdSocket == "" &&
+		p.ClientACL == nil && p.WorkspaceMinFreeBytes == 0
 }
 
 // readOwnershipRecord reads one job dir's ownership record for doctor's scan.
@@ -755,4 +762,53 @@ func (m *Manager) checkProtectedStore(verdict *CheckStatus, say func(string, ...
 	default:
 		say("deployment record: project %s instance %s snapshot fingerprint %s", rec.ProjectID, rec.InstanceID, rec.SnapshotFingerprint)
 	}
+}
+
+// checkWorkspacePolicy reports the writable deployment contract without
+// printing caller ids, token digests or secrets.
+func (m *Manager) checkWorkspacePolicy() CheckResult {
+	p := m.cfg.Policy
+	if !p.Protected() || p.AccessCeiling == "" || p.AccessCeiling == policy.AccessReadOnly {
+		return CheckResult{checkWorkspaceName, CheckPass, "not a writable instance"}
+	}
+	var problems []string
+	if p.WorkspaceKind != policy.WorkspaceKindCopy && p.WorkspaceKind != policy.WorkspaceKindLive {
+		problems = append(problems, "workspace kind is not copy/live")
+	}
+	if p.WorkspaceEpoch == "" {
+		problems = append(problems, "workspace epoch is empty")
+	}
+	if p.ClientACL == nil || len(p.ClientACL.Callers) == 0 {
+		problems = append(problems, "caller ACL is absent or empty")
+	}
+	if p.WorkspaceMinFreeBytes <= 0 {
+		problems = append(problems, "workspace free-space threshold is not positive")
+	}
+	if !filepath.IsAbs(p.TrustedGitPath) {
+		problems = append(problems, "trusted Git path is not absolute")
+	}
+	if !filepath.IsAbs(p.OpsIssuedFile) {
+		problems = append(problems, "ops-issued marker is not absolute")
+	}
+	if p.AccessCeiling == policy.AccessOps && !filepath.IsAbs(p.OpsdSocket) {
+		problems = append(problems, "ops ctl socket is not absolute")
+	}
+	if len(problems) != 0 {
+		return CheckResult{checkWorkspaceName, CheckFail, strings.Join(problems, "; ")}
+	}
+	callers := 0
+	if p.ClientACL != nil {
+		callers = len(p.ClientACL.Callers)
+	}
+	return CheckResult{checkWorkspaceName, CheckPass, fmt.Sprintf("kind=%s ceiling=%s epoch=%s callers=%d min_free=%d git=%s marker=%s", p.WorkspaceKind, p.AccessCeiling, p.WorkspaceEpoch, callers, p.WorkspaceMinFreeBytes, p.TrustedGitPath, p.OpsIssuedFile)}
+}
+
+func (m *Manager) checkInterlock() CheckResult {
+	if m.cfg.Policy.OpsIssuedFile == "" {
+		return CheckResult{checkInterlockName, CheckPass, "not configured"}
+	}
+	if err := m.CheckInterlock(); err != nil {
+		return CheckResult{checkInterlockName, CheckFail, err.Error()}
+	}
+	return CheckResult{checkInterlockName, CheckPass, "marker and ledger agree; no unresolved domain"}
 }

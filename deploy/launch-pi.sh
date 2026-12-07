@@ -274,8 +274,13 @@ if [ "$PI_WORKSPACE_KIND" != snapshot ]; then
         fi
         mv "$copy_tmp" "$PI_SNAPSHOT_DIR"
         rm -rf "$PI_SNAPSHOT_DIR.old.$$"
+        # The worker overlays the trusted hooks directory even when the
+        # source has none. A read-only cold-start root cannot create that
+        # mountpoint, so the copy owns an empty .agents directory.
+        mkdir -p "$PI_SNAPSHOT_DIR/.agents"
     else
         PI_SNAPSHOT_DIR="$PI_WORKSPACE_SRC"
+        [ -d "$PI_SNAPSHOT_DIR/.agents" ] || die "live workspace must contain an .agents directory for the trusted hooks mountpoint"
         if find "$PI_SNAPSHOT_DIR" -type f -links +1 -print -quit | grep -q .; then
             die "live workspace contains multiply-linked files; refusing a possible write-through alias"
         fi

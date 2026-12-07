@@ -3,11 +3,15 @@
 package deploy_test
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func writeExecutable(t *testing.T, path, body string) {
@@ -190,5 +194,118 @@ func TestLauncherV2WrapperSelectsRootAccess(t *testing.T) {
 	cmd.Env = append(env, "AGY_WORKER_ACCESS=invalid")
 	if err := cmd.Run(); err == nil {
 		t.Fatal("invalid access level was accepted")
+	}
+}
+
+func launcherFixtureEnv(root, kind, access string) []string {
+	bin := filepath.Join(root, "bin")
+	control := filepath.Join(root, "control")
+	return append(os.Environ(),
+		"PATH="+bin+":"+os.Getenv("PATH"),
+		"PI_PROJECT_ID=test", "PI_SNAPSHOT_DIR="+filepath.Join(root, "served"), "PI_STATE_DIR="+filepath.Join(root, "state"), "PI_CONTROL_DIR="+control,
+		"PI_LISTEN_ADDR=127.0.0.9:8766", "PI_ALLOWED_HOSTS=127.0.0.9:8766",
+		"PI_BWRAP="+filepath.Join(bin, "bwrap"), "PI_AGY_BIN="+filepath.Join(bin, "agy"), "PI_AGY_MCP_BIN="+filepath.Join(bin, "agy-mcp"),
+		"PI_AGY_CONFIG_DIR=", "PI_WORKSPACE_KIND="+kind, "PI_ACCESS_CEILING="+access, "PI_WORKSPACE_SRC="+filepath.Join(root, "source"),
+		"PI_CLIENT_ACL="+filepath.Join(root, "acl.json"), "AGY_MCP_GIT_BIN=/usr/bin/git", "AGY_MCP_OPS_ISSUED_FILE="+filepath.Join(control, "interlock", "ops-issued"),
+		"PI_WORKSPACE_MIN_FREE=1", "FAKE_STAGE="+filepath.Join(control, "stage"), "FAKE_BWRAP_LOG="+filepath.Join(root, "bwrap.log"),
+	)
+}
+
+func treeDigest(t *testing.T, root string) string {
+	t.Helper()
+	h := sha256.New()
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, path)
+		fmt.Fprintf(h, "%s:%v:", rel, entry.IsDir())
+		if !entry.IsDir() {
+			b, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			h.Write(b)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+func TestLauncherRefusesPopulatedCgroupBeforeStaging(t *testing.T) {
+	control, _, stage := runLauncherFixtureWithAccess(t, "copy", "workspace-write")
+	root := filepath.Dir(control)
+	cgroup := filepath.Join(root, "cgroup")
+	stale := filepath.Join(cgroup, "jobs", "stale")
+	if err := os.MkdirAll(stale, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stale, "cgroup.events"), []byte("populated 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cgroup, "cgroup.procs"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(stage, "SENTINEL")
+	if err := os.WriteFile(sentinel, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := treeDigest(t, stage)
+	env := append(launcherFixtureEnv(root, "copy", "workspace-write"), "PI_CGROUP="+cgroup)
+	cmd := exec.Command("sh", "launch-pi.sh")
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "cgroup is not empty") {
+		t.Fatalf("populated cgroup launch = %v, %s", err, out)
+	}
+	if after := treeDigest(t, stage); after != before {
+		t.Fatal("populated cgroup launch modified the old stage")
+	}
+	if b, err := os.ReadFile(sentinel); err != nil || string(b) != "keep" {
+		t.Fatalf("stage sentinel = %q (%v)", b, err)
+	}
+}
+
+func TestLauncherSecondInstancePreservesLiveStage(t *testing.T) {
+	control, _, stage := runLauncherFixtureWithAccess(t, "copy", "workspace-write")
+	root := filepath.Dir(control)
+	writeExecutable(t, filepath.Join(root, "bin", "agy-mcp"), "#!/bin/sh\ntouch \"$(dirname \"$0\")/server-ready\"\nsleep 30\n")
+	cmd := exec.Command("sh", "launch-pi.sh")
+	cmd.Dir = "."
+	cmd.Env = launcherFixtureEnv(root, "copy", "workspace-write")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); _ = cmd.Wait() }()
+	ready := filepath.Join(stage, "bin", "server-ready")
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := os.Stat(ready); err != nil {
+		t.Fatal("first launcher did not reach the held server")
+	}
+	before := treeDigest(t, stage)
+	logPath := filepath.Join(root, "bwrap.log")
+	logBefore, _ := os.ReadFile(logPath)
+	second := exec.Command("sh", "launch-pi.sh")
+	second.Env = launcherFixtureEnv(root, "copy", "workspace-write")
+	out, err := second.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "already owns") {
+		t.Fatalf("second launcher = %v, %s", err, out)
+	}
+	if after := treeDigest(t, stage); after != before {
+		t.Fatal("second launcher modified the live stage")
+	}
+	logAfter, _ := os.ReadFile(logPath)
+	if string(logAfter) != string(logBefore) {
+		t.Fatal("second launcher ran another probe")
 	}
 }

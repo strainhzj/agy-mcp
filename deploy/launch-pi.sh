@@ -237,6 +237,51 @@ if [ -n "$PI_CGROUP" ]; then
         mkdir -p "$PI_CGROUP/control" "$PI_CGROUP/jobs"
     fi
 fi
+
+mkdir -p "$PI_CONTROL_DIR"
+chmod 700 "$PI_CONTROL_DIR"
+
+# A launcher owns this instance for its whole lifetime, including after exec
+# replaces the shell with the server. A second launcher must fail before it
+# rewrites state, the manifest, staging or the trusted binary copies (W0-6b-2).
+# Linux uses flock; the mkdir/PID fallback keeps the check fail-closed on hosts
+# without flock and reclaims only a lock whose owner is demonstrably dead.
+if command -v flock >/dev/null 2>&1; then
+    exec 9<>"$PI_CONTROL_DIR/launcher.lock"
+    flock -n 9 || die "another launcher or supervisor already owns $PI_CONTROL_DIR"
+else
+    lock_dir="$PI_CONTROL_DIR/launcher.lock.d"
+    if ! mkdir "$lock_dir" 2>/dev/null; then
+        lock_pid=$(cat "$lock_dir/pid" 2>/dev/null || true)
+        if [ -n "$lock_pid" ] && kill -0 "$lock_pid" 2>/dev/null; then
+            die "another launcher or supervisor already owns $PI_CONTROL_DIR"
+        fi
+        rm -rf "$lock_dir"
+        mkdir "$lock_dir" || die "cannot acquire launcher lock"
+    fi
+    printf '%s\n' "$$" > "$lock_dir/pid"
+fi
+
+# A dead supervisor does not make a populated delegated domain safe to reuse.
+# Refuse before staging or probing when any job cgroup still reports processes
+# (W0-6b-3). systemd normally empties these on stop; this catches detached or
+# externally reparented remnants.
+if [ -n "${PI_CGROUP:-}" ] && [ -d "$PI_CGROUP/jobs" ]; then
+    events_list=$(find "$PI_CGROUP/jobs" -name cgroup.events -type f -print 2>/dev/null || true)
+    while IFS= read -r events; do
+        [ -n "$events" ] || continue
+        populated=$(awk '$1 == "populated" {print $2}' "$events" 2>/dev/null || true)
+        if [ "$populated" != "0" ]; then
+            die "delegated job cgroup is not empty: $events (populated=${populated:-unknown})"
+        fi
+    done <<EVENTS
+$events_list
+EVENTS
+fi
+
+mkdir -p "$PI_STATE_DIR"
+chmod 700 "$PI_STATE_DIR"
+
 # W1 preflight runs before any destructive workspace/staging change. The
 # snapshot/v1 path keeps its historical ordering; writable deployments refuse
 # here if nesting, source shape or path separation cannot be established.
@@ -423,9 +468,6 @@ for h in $(printf '%s' "$PI_ALLOWED_HOSTS" | tr ',' ' '); do
         *[!A-Za-z0-9.:_-]*|'') die "PI_ALLOWED_HOSTS entry $h: want host[:port] with no scheme, path or whitespace" ;;
     esac
 done
-
-mkdir -p "$PI_CONTROL_DIR" "$PI_STATE_DIR"
-chmod 700 "$PI_CONTROL_DIR" "$PI_STATE_DIR"
 
 # ---------------------------------------------------------------------------
 # Instance identity and bearer token, both control-plane private.

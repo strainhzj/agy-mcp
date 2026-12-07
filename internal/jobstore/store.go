@@ -52,6 +52,11 @@ type Meta struct {
 	// per-caller job visibility.
 	Access string `json:"access,omitempty"`
 	Caller string `json:"caller,omitempty"`
+	// HooksSHA256 is the digest of the served tree's .agents/hooks.json at
+	// admission (design section 4.0-9): the supervisor re-checks it before
+	// the worker is released, refusing the job when the file changed after
+	// the admission vetted it. Empty when no hooks file existed at admission.
+	HooksSHA256 string `json:"hooks_sha256,omitempty"`
 }
 
 // DecisionRecord is the audit trail of one model-selection decision (or its

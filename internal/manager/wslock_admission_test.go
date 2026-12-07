@@ -17,9 +17,11 @@ func writableManager(t *testing.T) *Manager {
 	t.Helper()
 	fp := "sha256:" + strings.Repeat("a", 64)
 	pol := policy.Policy{
-		Profile:             policy.ProfilePi,
-		AccessCeiling:       policy.AccessWorkspaceWrite,
-		SnapshotFingerprint: fp,
+		Profile:               policy.ProfilePi,
+		AccessCeiling:         policy.AccessWorkspaceWrite,
+		SnapshotFingerprint:   fp,
+		SnapshotRoot:          t.TempDir(),
+		WorkspaceMinFreeBytes: 1, // any positive threshold; the gate only needs a configured value here
 	}
 	return newManager(t, managerOpts{pol: pol, projectID: "proj-1", instanceID: "inst-1", snapshotFingerprint: fp})
 }

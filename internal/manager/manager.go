@@ -183,6 +183,11 @@ type StartRequest struct {
 	// empty.
 	Caller string
 
+	// hooksSHA is the digest of the served tree's .agents/hooks.json at
+	// admission (writable instances only); it travels to meta so the
+	// supervisor's pre-release re-check compares against the vetted value.
+	hooksSHA string
+
 	// accessResolved is the access level normalize resolved for this request
 	// (empty before normalize and on unprotected deployments, where the
 	// concept does not exist). requestKey hashes it and meta/ownership carry
@@ -910,6 +915,9 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 		if err := m.admitWorkspace(req.accessResolved); err != nil {
 			return Job{}, err
 		}
+		// The hooks identity is recorded at admission and re-checked by the
+		// supervisor before the worker is released (design section 4.0-9).
+		req.hooksSHA = policy.HooksDigest(p.SnapshotRoot)
 	}
 
 	// The skip-permissions decision is a policy property, so it rides through
@@ -1028,6 +1036,7 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 		Decision:       req.decision,
 		Access:         req.accessResolved,
 		Caller:         req.Caller,
+		HooksSHA256:    req.hooksSHA,
 	}
 	if req.IdempotencyKey != "" {
 		meta.RequestKey = requestKey(req)

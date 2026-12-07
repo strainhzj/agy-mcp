@@ -473,7 +473,20 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 		}
 		workerPID = spawnPID
 		trail.phase("spawned")
-		hs.release(true) // B7 把放行点换成审计门; 本批先在 spawn 成功即放行
+		// The pre-release gate (design section 4.0-9): the workspace state the
+		// admission vetted is re-checked against the on-disk reality before
+		// the worker is released. A refusal closes the handshake with EOF (the
+		// wrapper never execs agy), records the degraded shape, and fails the
+		// job.
+		if checkErr := preReleaseChecks(m); checkErr != nil {
+			hs.release(false)
+			_ = jobstore.WriteExitCodeDir(jobDir, jobstore.ExitSpawnFail)
+			trail.phase("refused")
+			trail.AuditComplete = true
+			trail.write(jobDir)
+			return fmt.Errorf("job %s: pre-release check: %w", m.ID, checkErr)
+		}
+		hs.release(true) // B7 把放行点换成审计门
 		trail.phase("released")
 	} else {
 		if err := cmd.Start(); err != nil {

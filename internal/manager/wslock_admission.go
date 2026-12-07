@@ -56,6 +56,17 @@ func (m *Manager) admitWorkspace(access string) error {
 		}
 	}
 
+	// The flood gate's space half (design section 4.4-6): the served tree's
+	// filesystem must hold the configured free bytes. The threshold itself is
+	// required at startup for any ceiling above read-only, so reaching here
+	// with a zero threshold is a wiring error and refuses.
+	if m.cfg.Policy.WorkspaceMinFreeBytes == 0 {
+		return fmt.Errorf("workspace admission: AGY_MCP_WORKSPACE_MIN_FREE is unset; write admission refuses until a threshold is configured")
+	}
+	if err := policy.AdmissionDiskCheck(m.cfg.Policy.SnapshotRoot, uint64(m.cfg.Policy.WorkspaceMinFreeBytes)); err != nil {
+		return err
+	}
+
 	mode := wslock.ModeShared
 	if access == string(policy.AccessWorkspaceWrite) || access == string(policy.AccessOps) {
 		mode = wslock.ModeExclusive

@@ -1554,6 +1554,18 @@ func (m *Manager) restoreEvaluate(l loadedJob) {
 		return // already finished; nothing to hold
 	}
 	if !m.processAlive(l.meta) {
+		// audit_missing 补写 (design section 4.4-5): a dead supervisor with no
+		// completion sentinel and no audit trail died before closing its
+		// audit - record the third audit state explicitly instead of leaving
+		// a silent gap. Best effort: a failed write leaves the absence, which
+		// the three-state rule reads the same way.
+		if _, terminal := m.store.ExitCode(l.id); !terminal {
+			if dir, derr := m.store.Dir(l.id); derr == nil {
+				if _, aerr := os.Stat(jobstore.AuditPath(dir)); aerr != nil {
+					_ = jobstore.WriteAuditMissingDir(dir)
+				}
+			}
+		}
 		return // supervisor gone; GarbageCollect will reap it
 	}
 	// forceAdmit counts the job and holds its key unconditionally: a restored job is

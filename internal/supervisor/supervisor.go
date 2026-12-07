@@ -242,6 +242,11 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 	if err != nil {
 		return err
 	}
+	// The baseline audit trail (design section 4.4-5): phases accumulate and
+	// the trail is rewritten at each close point, always before the exit
+	// sentinel - the completion signal a manager polls must be the last thing
+	// the job dir gains.
+	trail := auditTrail{JobID: m.ID, Started: time.Now().UTC()}
 
 	// The workspace lock (design section 4.4-2): the supervisor holds it for
 	// the job's whole lifetime, so a manager crash cannot drop a running
@@ -280,6 +285,7 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 			return fmt.Errorf("record holder: %w", err)
 		}
 		defer wslock.RemoveHolder(stateDir, m.ID)
+		trail.phase("armed")
 	}
 
 	// Arm cancel detection first, before opening the job files and starting agy. A
@@ -405,8 +411,7 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 			hs, cgErr = newHandshake()
 		}
 		if cgErr != nil {
-			_ = jobstore.WriteExitCodeDir(jobDir, jobstore.ExitSpawnFail)
-			return fmt.Errorf("job %s: cgroup spawn setup: %w", m.ID, cgErr)
+			return failSpawn(jobDir, m.ID, fmt.Errorf("job %s: cgroup spawn setup: %w", m.ID, cgErr))
 		}
 		defer jobCGFile.Close()
 		rawSpawn = true
@@ -448,8 +453,7 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 		if perr != nil {
 			_ = pw.Close()
 			hs.release(false)
-			_ = jobstore.WriteExitCodeDir(jobDir, jobstore.ExitSpawnFail)
-			return perr
+			return failSpawn(jobDir, m.ID, perr)
 		}
 		go func() {
 			_, _ = io.Copy(errW, errPr)
@@ -465,18 +469,19 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 		if serr != nil {
 			_ = pw.Close()
 			hs.release(false)
-			_ = jobstore.WriteExitCodeDir(jobDir, jobstore.ExitSpawnFail)
-			return fmt.Errorf("job %s: cgroup spawn: %w", m.ID, serr)
+			return failSpawn(jobDir, m.ID, fmt.Errorf("job %s: cgroup spawn: %w", m.ID, serr))
 		}
 		workerPID = spawnPID
+		trail.phase("spawned")
 		hs.release(true) // B7 把放行点换成审计门; 本批先在 spawn 成功即放行
+		trail.phase("released")
 	} else {
 		if err := cmd.Start(); err != nil {
 			_ = pw.Close()
-			_ = jobstore.WriteExitCodeDir(jobDir, jobstore.ExitSpawnFail)
-			return err
+			return failSpawn(jobDir, m.ID, err)
 		}
 		workerPID = cmd.Process.Pid
+		trail.phase("spawned")
 	}
 	// The worker is past the spawn line: record running so a dead supervisor
 	// with a running holder tells the sweep the worker may still live (the
@@ -510,8 +515,7 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 			// unexpected failure as fatal, killing agy so it cannot outlive the sentinel.
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
-			_ = jobstore.WriteExitCodeDir(jobDir, jobstore.ExitSpawnFail)
-			return err
+			return failSpawn(jobDir, m.ID, err)
 		}
 		grp = g
 	}
@@ -640,6 +644,13 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 			}
 		}
 	}
+	// The audit trail closes before the completion sentinel (design section
+	// 4.4-5): the completion signal a manager polls is the last thing the job
+	// dir gains. A trail from a job that ran is complete; the spawn-failure
+	// path writes its own simplified trail (failSpawn).
+	trail.phase("terminal")
+	trail.AuditComplete = true
+	trail.write(jobDir)
 	return writeTerminalSentinel(jobDir, rawCode, rawWaitFailed, rawSignalTerm, externalStop, timedOut, cancelled)
 }
 
@@ -686,22 +697,3 @@ func writeTerminalSentinel(jobDir string, code int, waitFailed, signalTerm bool,
 	}
 	return jobstore.WriteExitCodeDir(jobDir, resolveExitCode(code, waitFailed, closed(timedOut), closed(cancelled)))
 }
-
-// groupHandle is the process-tree kill seam both spawn paths share: the exec
-// path wraps proc.Track's group, the raw spawn path wraps the clone3 child's
-// own group (setsid made pid == pgid).
-type groupHandle interface {
-	Terminate(sig syscall.Signal) error
-	Close() error
-}
-
-// rawGroupHandle kills the worker's process group by -pgid. Close is a no-op:
-// the raw path reaps through proc.WaitPid, which is the only reaper for the
-// child.
-type rawGroupHandle struct{ pgid int }
-
-func (g rawGroupHandle) Terminate(sig syscall.Signal) error {
-	return syscall.Kill(-g.pgid, sig)
-}
-
-func (g rawGroupHandle) Close() error { return nil }

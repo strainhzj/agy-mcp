@@ -109,6 +109,20 @@ const (
 	// writes it together with the exit sentinel, and the derivation reads the
 	// marker, so the reason never depends on the exit code alone.
 	WsLockBusyFile = "wslock_busy"
+	// AuditFile is the job's audit trail (design section 4.4-5): the phased
+	// record the supervisor writes before the exit sentinel, carrying
+	// audit_complete when every phase closed. It is written last-but-one;
+	// only the completion sentinel comes after it.
+	AuditFile = "audit.json"
+	// AuditIncompleteFile marks an audit trail that could not be written.
+	// Its own write is best effort: if even the marker fails, the absence of
+	// both files reads as an unusable audit (the three-state rule).
+	AuditIncompleteFile = "audit_incomplete"
+	// AuditMissingFile marks a job whose supervisor died before closing an
+	// audit trail. Written by the manager's startup recovery (and its live
+	// watch) so every dead job carries an explicit audit state instead of a
+	// silent gap.
+	AuditMissingFile = "audit_missing"
 	// CollectedFile is the marker an MCP tool writes as it returns a job's
 	// terminal outcome, so hook-wait can skip a wake that would carry nothing new
 	// (issue #194). It does not prove the client received the response. Existence
@@ -160,7 +174,28 @@ func ExitCodePath(dir string) string { return filepath.Join(dir, ExitCodeFile) }
 func ProgressPath(dir string) string { return filepath.Join(dir, ProgressFile) }
 func ResultPath(dir string) string   { return filepath.Join(dir, ResultFile) }
 
-func WsLockBusyPath(dir string) string          { return filepath.Join(dir, WsLockBusyFile) }
+func WsLockBusyPath(dir string) string { return filepath.Join(dir, WsLockBusyFile) }
+
+// AuditPath is the audit-trail path in a job dir.
+func AuditPath(dir string) string { return filepath.Join(dir, AuditFile) }
+
+// WriteAuditDir writes the audit trail atomically and durably. Callers pair
+// it with an audit_incomplete marker when it fails, keeping the three-state
+// audit contract (complete / incomplete / missing) explicit on disk.
+func WriteAuditDir(dir string, b []byte) error {
+	return writeFileAtomicDurable(dir, AuditFile, b)
+}
+
+// WriteAuditIncompleteDir writes the unusable-audit marker.
+func WriteAuditIncompleteDir(dir string) error {
+	return writeFileAtomicDurable(dir, AuditIncompleteFile, []byte("1"))
+}
+
+// WriteAuditMissingDir writes the no-audit marker (supervisor died before
+// closing its trail).
+func WriteAuditMissingDir(dir string) error {
+	return writeFileAtomicDurable(dir, AuditMissingFile, []byte("1"))
+}
 func OwnershipPath(dir string) string           { return filepath.Join(dir, OwnershipFile) }
 func InstanceRecordPath(stateDir string) string { return filepath.Join(stateDir, InstanceRecordFile) }
 

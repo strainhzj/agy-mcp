@@ -95,3 +95,22 @@ func TestSpawnIntoCgroupRunsInGroup(t *testing.T) {
 	}
 	_ = exec.Command("true")
 }
+
+func TestSpawnPlainForkPassesEnvironment(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "env")
+	script := filepath.Join(t.TempDir(), "env.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s' \"$W0_SPAWN_ENV\" > \""+out+"\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pid, err := SpawnIntoCgroup(0, script, []string{script}, []string{"W0_SPAWN_ENV=passed"}, SpawnOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WaitPid(pid); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(out)
+	if err != nil || string(b) != "passed" {
+		t.Fatalf("child environment = %q (%v)", b, err)
+	}
+}

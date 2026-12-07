@@ -92,12 +92,13 @@ const (
 // state already is the reason), and a running or done job has no failure to
 // name.
 const (
-	ReasonQuotaExhausted = "quota_exhausted" // agy hit a provider quota, rate-limit or AI credits wall; transient unless Status.Retryable is false
-	ReasonTimeout        = "timeout"         // the run outlived its timeout: agy-mcp killed it, or agy's own --print-timeout cut the turn short
-	ReasonWsLockBusy     = "wslock_busy"     // the workspace lock was held at admission (design section 4.4-2); no agy process ran and the marker file is the classification's source of truth
-	ReasonSpawnFailed    = "spawn_failed"    // the agy binary could not be started, or agy itself exited 127 (one exit sentinel covers both)
-	ReasonAgyError       = "agy_error"       // agy itself reported an error, exited non-zero, refused tool actions under its permission policy, or returned an indeterminate result
-	ReasonInterrupted    = "interrupted"     // the job process vanished without writing a result
+	ReasonQuotaExhausted   = "quota_exhausted"    // agy hit a provider quota, rate-limit or AI credits wall; transient unless Status.Retryable is false
+	ReasonTimeout          = "timeout"            // the run outlived its timeout: agy-mcp killed it, or agy's own --print-timeout cut the turn short
+	ReasonWsLockBusy       = "wslock_busy"        // the workspace lock was held at admission (design section 4.4-2); no agy process ran and the marker file is the classification's source of truth
+	ReasonGitShapeDegraded = "git_shape_degraded" // the source Git shape left the supported envelope before release (design section 4.0-5); the job-dir marker is the classification's source of truth
+	ReasonSpawnFailed      = "spawn_failed"       // the agy binary could not be started, or agy itself exited 127 (one exit sentinel covers both)
+	ReasonAgyError         = "agy_error"          // agy itself reported an error, exited non-zero, refused tool actions under its permission policy, or returned an indeterminate result
+	ReasonInterrupted      = "interrupted"        // the job process vanished without writing a result
 	// ReasonBackgroundAborted: agy ended the run itself (a clean exit, with a
 	// SUCCESS payload in the run MEASURED against agy 1.2.7, issue #173; a clean
 	// exit with no terminal payload and a job recovered from its payload also
@@ -324,6 +325,11 @@ func wsLockBusyMarked(dir string) bool {
 	return err == nil
 }
 
+func gitShapeDegradedMarked(dir string) bool {
+	_, err := os.Stat(jobstore.GitShapeDegradedPath(dir))
+	return err == nil
+}
+
 // status is Status without the policy gates; RestoreAndCollect's startup scan
 // and other internal readers go through here.
 func (m *Manager) status(id string) (Status, error) {
@@ -471,6 +477,11 @@ func (m *Manager) statusFromExitCode(dir string, meta jobstore.Meta, st Status, 
 	if wsLockBusyMarked(dir) {
 		st.State = StateFailed
 		st.FailureReason = ReasonWsLockBusy
+		return st
+	}
+	if gitShapeDegradedMarked(dir) {
+		st.State = StateFailed
+		st.FailureReason = ReasonGitShapeDegraded
 		return st
 	}
 	res, hasResult := readResultPayload(dir)

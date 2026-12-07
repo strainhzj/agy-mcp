@@ -1,6 +1,8 @@
 package gitproof
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,13 +20,16 @@ const (
 
 // ExportOptions describes one trusted export generation.
 type ExportOptions struct {
-	GitPath       string
-	SourceRoot    string
-	OutputDir     string
-	ScratchDir    string
-	Epoch         string
-	Live          bool
-	CommitMessage string
+	GitPath    string
+	SourceRoot string
+	OutputDir  string
+	ScratchDir string
+	Epoch      string
+	// ExpectedHooksSHA256 binds the export to the hooks identity admission
+	// vetted. Empty disables this additional check (library-only callers).
+	ExpectedHooksSHA256 string
+	Live                bool
+	CommitMessage       string
 }
 
 // ExportResult identifies the published generation artifacts.
@@ -138,6 +143,9 @@ func ExportSnapshot(opts ExportOptions) (ExportResult, error) {
 		return result, err
 	}
 	if err := CheckSourceLFS(sourceRoot, sourceGit); err != nil {
+		return result, err
+	}
+	if err := checkExpectedHooks(sourceRoot, opts.ExpectedHooksSHA256); err != nil {
 		return result, err
 	}
 	finalIndex, err := os.ReadFile(indexPath)
@@ -291,4 +299,20 @@ func RestoreSnapshot(gitPath, bundlePath, tarPath, manifestPath, receiptPath, de
 func RefList(snap RefSnapshot) string {
 	refs := refNames(snap)
 	return strings.Join(refs, ", ")
+}
+
+func checkExpectedHooks(root, expected string) error {
+	if expected != "" && hooksDigest(root) != expected {
+		return fmt.Errorf("hooks identity changed after admission")
+	}
+	return nil
+}
+
+func hooksDigest(root string) string {
+	b, err := os.ReadFile(filepath.Join(root, ".agents", "hooks.json"))
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }

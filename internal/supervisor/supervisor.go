@@ -490,7 +490,7 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 		// the worker is released. A refusal closes the handshake with EOF (the
 		// wrapper never execs agy), records the degraded shape, and fails the
 		// job.
-		if checkErr := preReleaseChecks(m); checkErr != nil {
+		if checkErr := preReleaseChecks(m, jobDir); checkErr != nil {
 			hs.release(false)
 			_ = jobstore.WriteExitCodeDir(jobDir, jobstore.ExitSpawnFail)
 			trail.phase("refused")

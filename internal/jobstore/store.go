@@ -118,6 +118,9 @@ const (
 	// writes it together with the exit sentinel, and the derivation reads the
 	// marker, so the reason never depends on the exit code alone.
 	WsLockBusyFile = "wslock_busy"
+	// GitShapeDegradedFile marks a job refused because its source Git shape
+	// left the supported envelope.
+	GitShapeDegradedFile = "git-shape-degraded"
 	// AuditFile is the job's audit trail (design section 4.4-5): the phased
 	// record the supervisor writes before the exit sentinel, carrying
 	// audit_complete when every phase closed. It is written last-but-one;
@@ -184,6 +187,9 @@ func ProgressPath(dir string) string { return filepath.Join(dir, ProgressFile) }
 func ResultPath(dir string) string   { return filepath.Join(dir, ResultFile) }
 
 func WsLockBusyPath(dir string) string { return filepath.Join(dir, WsLockBusyFile) }
+
+// GitShapeDegradedPath is the job-dir Git-shape refusal marker.
+func GitShapeDegradedPath(dir string) string { return filepath.Join(dir, GitShapeDegradedFile) }
 
 // AuditPath is the audit-trail path in a job dir.
 func AuditPath(dir string) string { return filepath.Join(dir, AuditFile) }
@@ -407,6 +413,11 @@ func WriteExitCodeDir(dir string, code int) error {
 // completion paths follow.
 func WriteWsLockBusyDir(dir string) error {
 	return writeFileAtomicDurable(dir, WsLockBusyFile, []byte("1"))
+}
+
+// WriteGitShapeDegradedDir writes the job-dir shape refusal marker.
+func WriteGitShapeDegradedDir(dir string) error {
+	return writeFileAtomicDurable(dir, GitShapeDegradedFile, []byte("1"))
 }
 
 // WriteCancelDir creates a job's cancel sentinel. Windows polls it for the

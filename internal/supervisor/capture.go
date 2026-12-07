@@ -26,6 +26,7 @@ func captureGeneration(m jobstore.Meta, jobDir, phase string) (string, error) {
 		GitPath: m.GitPath, SourceRoot: m.ExportRoot,
 		OutputDir: out, ScratchDir: scratch,
 		Epoch: m.ID + ":" + phase, CommitMessage: "agy " + phase + " capture",
+		ExpectedHooksSHA256: m.HooksSHA256,
 	})
 	if err != nil {
 		return "", fmt.Errorf("trusted %s capture: %w", phase, err)

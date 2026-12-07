@@ -82,3 +82,24 @@ func TestWsLockBusyFileIsJobDirContract(t *testing.T) {
 		t.Fatalf("WsLockBusyPath does not join the marker name: %q", jobstore.WsLockBusyPath("/j"))
 	}
 }
+
+// TestGitShapeDegradedClassification pins the job-dir marker as the source of
+// truth for the shape refusal, analogous to wslock_busy.
+func TestGitShapeDegradedClassification(t *testing.T) {
+	m := newManager(t, managerOpts{})
+	id := "job-git-shape"
+	dir := createJob(t, m, id)
+	if err := jobstore.WriteGitShapeDegradedDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobstore.WriteExitCodeDir(dir, jobstore.ExitSpawnFail); err != nil {
+		t.Fatal(err)
+	}
+	st, err := m.Status(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.State != StateFailed || st.FailureReason != ReasonGitShapeDegraded {
+		t.Fatalf("shape refusal = %+v", st)
+	}
+}

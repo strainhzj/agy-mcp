@@ -119,3 +119,24 @@ func TestExportSnapshotRefusesSourceConfigHooks(t *testing.T) {
 		t.Fatalf("source hooksPath = %v, want refusal", err)
 	}
 }
+
+func TestExportSnapshotChecksExpectedHooksIdentity(t *testing.T) {
+	opts := pipelineOptions(t)
+	if err := os.MkdirAll(filepath.Join(opts.SourceRoot, ".agents"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hooks := filepath.Join(opts.SourceRoot, ".agents", "hooks.json")
+	if err := os.WriteFile(hooks, []byte(`{"admission":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts.ExpectedHooksSHA256 = SHA256Hex([]byte(`{"admission":{}}`))
+	if _, err := ExportSnapshot(opts); err != nil {
+		t.Fatalf("matching hooks identity refused: %v", err)
+	}
+	opts.OutputDir = filepath.Join(filepath.Dir(opts.OutputDir), "generation-2")
+	opts.ScratchDir = filepath.Join(filepath.Dir(opts.ScratchDir), "scratch-2")
+	opts.ExpectedHooksSHA256 = SHA256Hex([]byte(`{"different":{}}`))
+	if _, err := ExportSnapshot(opts); err == nil || !strings.Contains(err.Error(), "hooks identity") {
+		t.Fatalf("changed hooks identity = %v, want refusal", err)
+	}
+}

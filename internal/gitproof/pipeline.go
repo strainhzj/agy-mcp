@@ -30,15 +30,22 @@ type ExportOptions struct {
 	ExpectedHooksSHA256 string
 	Live                bool
 	CommitMessage       string
+	// Auxiliary enables the explicitly untrusted sandbox diff. BwrapPath is
+	// required only when Auxiliary is true; failure is a warning, never a
+	// trusted-export failure.
+	Auxiliary bool
+	BwrapPath string
 }
 
 // ExportResult identifies the published generation artifacts.
 type ExportResult struct {
-	Receipt      Receipt
-	TarPath      string
-	ManifestPath string
-	BundlePath   string
-	ReceiptPath  string
+	Receipt          Receipt
+	TarPath          string
+	ManifestPath     string
+	BundlePath       string
+	ReceiptPath      string
+	AuxiliaryPath    string
+	AuxiliaryWarning string
 }
 
 // ExportSnapshot runs the full trusted pipeline and publishes one generation
@@ -178,12 +185,26 @@ func ExportSnapshot(opts ExportOptions) (ExportResult, error) {
 		return result, err
 	}
 	receipt.BundleSHA256 = bundleHash
+	var auxiliaryPath, auxiliaryWarning string
+	if opts.Auxiliary {
+		auxPath := filepath.Join(opts.OutputDir, "auxiliary-diff.json")
+		aux, auxErr := BuildAuxiliaryDiff(opts.BwrapPath, opts.GitPath, tg, sourceRoot, filepath.Join(opts.ScratchDir, "auxiliary"))
+		if auxErr == nil {
+			auxErr = WriteAuxiliaryDiff(auxPath, aux)
+		}
+		if auxErr != nil {
+			auxiliaryWarning = auxErr.Error()
+		} else {
+			auxiliaryPath = auxPath
+			receipt.AuxSHA256 = aux.SHA256
+		}
+	}
 	receiptPath := filepath.Join(opts.OutputDir, ReceiptArtifact)
 	if err := WriteReceipt(receiptPath, receipt); err != nil {
 		return result, err
 	}
 	published = true
-	return ExportResult{Receipt: receipt, TarPath: tarPath, ManifestPath: manifestPath, BundlePath: bundlePath, ReceiptPath: receiptPath}, nil
+	return ExportResult{Receipt: receipt, TarPath: tarPath, ManifestPath: manifestPath, BundlePath: bundlePath, ReceiptPath: receiptPath, AuxiliaryPath: auxiliaryPath, AuxiliaryWarning: auxiliaryWarning}, nil
 }
 
 func refNames(snap RefSnapshot) []string {

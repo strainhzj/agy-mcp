@@ -140,3 +140,19 @@ func TestExportSnapshotChecksExpectedHooksIdentity(t *testing.T) {
 		t.Fatalf("changed hooks identity = %v, want refusal", err)
 	}
 }
+
+func TestExportSnapshotAuxiliaryFailureIsNonFatal(t *testing.T) {
+	opts := pipelineOptions(t)
+	opts.Auxiliary = true
+	opts.BwrapPath = "/nonexistent/bwrap"
+	result, err := ExportSnapshot(opts)
+	if err != nil {
+		t.Fatalf("auxiliary failure blocked trusted export: %v", err)
+	}
+	if result.AuxiliaryWarning == "" || result.AuxiliaryPath != "" || result.Receipt.AuxSHA256 != "" {
+		t.Fatalf("auxiliary warning contract = %+v", result)
+	}
+	if _, err := ReadReceipt(result.ReceiptPath); err != nil {
+		t.Fatal(err)
+	}
+}

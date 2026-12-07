@@ -53,11 +53,15 @@ func opsdMain(args []string, stdout, stderr io.Writer) int {
 // the mapping pure makes the security-critical marker and per-job checker wiring
 // testable without starting sockets.
 func opsdServerConfig(cfg opsd.FileConfig, secret []byte) opsd.Config {
+	helperPath, _ := filepath.Abs(os.Args[0])
 	return opsd.Config{
 		InstanceID: cfg.InstanceID, LedgerDir: cfg.LedgerDir, Secret: secret,
 		ControlSocket: cfg.ControlSocket, JobSocketDir: cfg.JobSocketDir,
 		HistoryDir: cfg.HistoryDir, OpsIssuedMarker: cfg.OpsIssuedMarker,
-		DomainEmpty: func() (bool, error) { return opsd.CgroupDomainEmpty(cfg.DomainCgroup) },
+		AccessCeiling: "ops", SystemdPath: cfg.SystemdPath,
+		ScriptRoot: cfg.ScriptRoot, ScriptSpecs: cfg.ScriptSpecs,
+		ScriptHelperPath: helperPath,
+		DomainEmpty:      func() (bool, error) { return opsd.CgroupDomainEmpty(cfg.DomainCgroup) },
 		JobDomainEmpty: func(jobID string) (bool, error) {
 			return opsd.CgroupDomainEmpty(filepath.Join(cfg.DomainCgroup, jobID))
 		},

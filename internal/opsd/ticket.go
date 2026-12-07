@@ -22,7 +22,7 @@ type ticketClaims struct {
 // NewTicket signs a short-lived, job-bound one-time ticket. Issuance must be
 // preceded by the durable ops-issued transition in Ledger.IssueTicket.
 func NewTicket(secret []byte, instanceID, jobID, action string, ttl time.Duration) (string, error) {
-	if len(secret) < 32 || !safeID(instanceID) || !safeID(jobID) || action == "" || ttl <= 0 {
+	if len(secret) < 32 || !safeID(instanceID) || !safeID(jobID) || !safeAction(action) || ttl <= 0 || ttl > 24*time.Hour {
 		return "", fmt.Errorf("invalid ticket parameters")
 	}
 	nonce := make([]byte, 16)
@@ -67,8 +67,12 @@ func ParseTicket(secret []byte, raw string) (ticketClaims, error) {
 	if err := json.Unmarshal(payload, &claims); err != nil {
 		return claims, ErrInvalidTicket
 	}
-	if !safeID(claims.InstanceID) || !safeID(claims.JobID) || claims.Action == "" || claims.ActionID == "" || claims.ExpiresAt <= time.Now().Unix() {
+	if !safeID(claims.InstanceID) || !safeID(claims.JobID) || !safeAction(claims.Action) || claims.ActionID == "" || claims.ExpiresAt <= time.Now().Unix() {
 		return claims, ErrInvalidTicket
 	}
 	return claims, nil
+}
+
+func safeAction(action string) bool {
+	return action != "" && len(action) <= 512 && !strings.ContainsAny(action, "\x00\r\n")
 }

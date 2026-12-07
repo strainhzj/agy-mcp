@@ -14,6 +14,9 @@ import (
 func testLedger(t *testing.T) (*Ledger, string, []byte) {
 	t.Helper()
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	secret := []byte(strings.Repeat("s", 32))
 	l, err := OpenLedger(dir, "instance-a", secret)
 	if err != nil {

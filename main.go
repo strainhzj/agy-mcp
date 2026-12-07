@@ -16,6 +16,7 @@ import (
 	"github.com/tphakala/agy-mcp/v2/internal/config"
 	"github.com/tphakala/agy-mcp/v2/internal/manager"
 	"github.com/tphakala/agy-mcp/v2/internal/mcptools"
+	"github.com/tphakala/agy-mcp/v2/internal/opsd"
 	"github.com/tphakala/agy-mcp/v2/internal/policy"
 	"github.com/tphakala/agy-mcp/v2/internal/supervisor"
 )
@@ -33,6 +34,17 @@ func main() {
 
 	if len(os.Args) >= 2 && os.Args[1] == "opsd" {
 		os.Exit(opsdMain(os.Args[2:], os.Stdout, os.Stderr))
+	}
+
+	if len(os.Args) >= 2 && os.Args[1] == "opsd-script-helper" {
+		if err := opsd.RunScriptHelper(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "opsd-script-helper: %v\n", err)
+			if code, ok := opsd.ScriptExitCode(err); ok {
+				os.Exit(code)
+			}
+			os.Exit(1)
+		}
+		return
 	}
 
 	if len(os.Args) >= 2 && os.Args[1] == "run-job" {

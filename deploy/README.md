@@ -329,4 +329,6 @@ read-only toolchain at `/opt/go`.
 
 The W1 minimal `agy-opsd` runs separately with an owner-only JSON config. Its
 ctl socket is mounted only into the control plane for ops-capable instances.
-W3 adds the systemd action whitelist and script execution domain.
+W3 adds the systemd action whitelist and script execution domain. See
+[docs/ops-gateway.md](../docs/ops-gateway.md) for the ticket, WAL, socket, and
+script registration contract.

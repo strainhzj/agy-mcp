@@ -67,6 +67,45 @@ func (c *Client) TerminalJob(ctx context.Context, jobID string) (DrainResult, er
 	return result, err
 }
 
+// JobClient speaks to one job socket. The socket path is not an authority by
+// itself: the daemon also checks the HMAC ticket's embedded job id.
+type JobClient struct {
+	jobID string
+	*Client
+}
+
+func NewJobClient(socket, jobID string) *JobClient {
+	return &JobClient{jobID: jobID, Client: NewClient(socket)}
+}
+
+func (c *JobClient) IssueSystemd(ctx context.Context, action SystemdAction, ttl time.Duration) (string, error) {
+	var out struct {
+		Ticket string `json:"ticket"`
+	}
+	err := c.post(ctx, "/issue", map[string]any{"job_id": c.jobID, "kind": action.Kind, "unit": action.Unit, "ttl_seconds": int64(ttl / time.Second)}, &out)
+	return out.Ticket, err
+}
+
+func (c *JobClient) IssueScript(ctx context.Context, name string, ttl time.Duration) (string, error) {
+	var out struct {
+		Ticket string `json:"ticket"`
+	}
+	err := c.post(ctx, "/issue", map[string]any{"job_id": c.jobID, "script": name, "ttl_seconds": int64(ttl / time.Second)}, &out)
+	return out.Ticket, err
+}
+
+func (c *JobClient) ExecuteSystemd(ctx context.Context, ticket string, action SystemdAction) (ActionResult, error) {
+	var out ActionResult
+	err := c.post(ctx, "/systemd/execute", map[string]any{"ticket": ticket, "kind": action.Kind, "unit": action.Unit}, &out)
+	return out, err
+}
+
+func (c *JobClient) ExecuteScript(ctx context.Context, ticket, name string) (ActionResult, error) {
+	var out ActionResult
+	err := c.post(ctx, "/script/execute", map[string]string{"ticket": ticket, "name": name}, &out)
+	return out, err
+}
+
 // Status reads the ledger snapshot.
 func (c *Client) Status(ctx context.Context) (Status, error) {
 	var status Status

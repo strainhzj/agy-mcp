@@ -12,14 +12,17 @@ import (
 // FileConfig is the deployment-owned opsd configuration. Secrets are read
 // from a file, never embedded in JSON.
 type FileConfig struct {
-	InstanceID      string `json:"instance_id"`
-	LedgerDir       string `json:"ledger_dir"`
-	SecretFile      string `json:"secret_file"`
-	ControlSocket   string `json:"control_socket"`
-	JobSocketDir    string `json:"job_socket_dir"`
-	HistoryDir      string `json:"history_dir"`
-	DomainCgroup    string `json:"domain_cgroup"`
-	OpsIssuedMarker string `json:"ops_issued_marker"`
+	InstanceID      string       `json:"instance_id"`
+	LedgerDir       string       `json:"ledger_dir"`
+	SecretFile      string       `json:"secret_file"`
+	ControlSocket   string       `json:"control_socket"`
+	JobSocketDir    string       `json:"job_socket_dir"`
+	HistoryDir      string       `json:"history_dir"`
+	DomainCgroup    string       `json:"domain_cgroup"`
+	OpsIssuedMarker string       `json:"ops_issued_marker"`
+	SystemdPath     string       `json:"systemd_path,omitempty"`
+	ScriptRoot      string       `json:"script_root,omitempty"`
+	ScriptSpecs     []ScriptSpec `json:"scripts,omitempty"`
 }
 
 // LoadFileConfig strictly decodes an opsd config, including nested duplicate
@@ -45,6 +48,11 @@ func LoadFileConfig(path string) (FileConfig, error) {
 	}
 	if !safeID(cfg.InstanceID) {
 		return cfg, fmt.Errorf("invalid instance_id")
+	}
+	for name, value := range map[string]string{"systemd_path": cfg.SystemdPath, "script_root": cfg.ScriptRoot} {
+		if value != "" && !filepath.IsAbs(value) {
+			return cfg, fmt.Errorf("%s must be absolute", name)
+		}
 	}
 	info, err := os.Stat(cfg.SecretFile)
 	if err != nil {

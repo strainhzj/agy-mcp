@@ -841,6 +841,8 @@ func loadProjectManifest(c *Config) error {
 			return fmt.Errorf("%s is required and must be absolute for an ops-capable instance", EnvOpsdSocket)
 		}
 		p.OpsdSocket = socket
+	} else if _, set := os.LookupEnv(EnvOpsdSocket); set {
+		return fmt.Errorf("%s must be unset when the manifest ceiling is %q; RO/RW instances do not expose an ops socket", EnvOpsdSocket, string(m.AccessCeiling))
 	}
 	// The manifest's project identity is what the ownership records carry, so
 	// the resolved Config mirrors it rather than keeping a second spelling.

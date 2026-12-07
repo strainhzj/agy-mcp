@@ -18,8 +18,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -48,6 +50,8 @@ var (
 	ErrInvalidTicket  = errors.New("invalid operations ticket")
 	ErrTicketConsumed = errors.New("operations ticket was already consumed")
 	ErrActionPending  = errors.New("operations actions are still pending")
+	ErrActionRejected = errors.New("operations action was rejected")
+	ErrPersistence    = errors.New("operations ledger persistence failed")
 )
 
 // Record is one immutable WAL entry. Hash chains the canonical JSON of the
@@ -64,6 +68,7 @@ type Record struct {
 	ActionID   string      `json:"action_id,omitempty"`
 	State      string      `json:"state,omitempty"`
 	Evidence   string      `json:"evidence,omitempty"`
+	Outcome    string      `json:"outcome,omitempty"`
 	OpsIssued  bool        `json:"ops_issued,omitempty"`
 	Drain      DrainResult `json:"drain,omitempty"`
 }
@@ -74,13 +79,17 @@ type Record struct {
 type DrainResult struct {
 	Confirmed  int      `json:"confirmed"`
 	Cancelled  int      `json:"cancelled"`
+	Failed     int      `json:"failed,omitempty"`
+	Skipped    int      `json:"skipped,omitempty"`
 	Unresolved []string `json:"unresolved"`
 }
 
 type jobState struct {
-	Protocol string
-	Actions  map[string]string
-	Drain    DrainResult
+	Protocol   string
+	Actions    map[string]string
+	ActionName map[string]string
+	Outcomes   map[string]string
+	Drain      DrainResult
 }
 
 // Ledger is the authoritative state machine. Every public transition takes
@@ -99,8 +108,10 @@ type Ledger struct {
 	opsIssued    bool
 	jobs         map[string]*jobState
 	actions      map[string]string
+	outcomes     map[string]string
 	consumed     map[string]bool
 	closed       bool
+	poisoned     bool
 	lockFile     *ledgerLock
 	issuedMarker string
 }
@@ -118,11 +129,18 @@ func OpenLedger(dir, instanceID string, secret []byte) (*Ledger, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("ledger directory must be private")
+	}
 	lock, err := lockLedger(dir)
 	if err != nil {
 		return nil, err
 	}
-	l := &Ledger{dir: dir, walPath: filepath.Join(dir, "ledger.jsonl"), instanceID: instanceID, secret: append([]byte(nil), secret...), instance: InstanceActive, jobs: map[string]*jobState{}, actions: map[string]string{}, consumed: map[string]bool{}}
+	l := &Ledger{dir: dir, walPath: filepath.Join(dir, "ledger.jsonl"), instanceID: instanceID, secret: append([]byte(nil), secret...), instance: InstanceActive, jobs: map[string]*jobState{}, actions: map[string]string{}, outcomes: map[string]string{}, consumed: map[string]bool{}}
 	if err := l.load(); err != nil {
 		lock.Close()
 		return nil, err
@@ -201,12 +219,17 @@ func (l *Ledger) apply(r *Record) {
 	case "action_prepared":
 		l.ensureJobLocked(r.JobID)
 		l.jobs[r.JobID].Actions[r.ActionID] = ActionPrepared
+		l.jobs[r.JobID].ActionName[r.ActionID] = r.Evidence
+		l.jobs[r.JobID].Outcomes[r.ActionID] = ""
 		l.actions[r.ActionID] = ActionPrepared
-	case "action_confirmed", "action_cancelled", "action_unresolved", "action_reconciled":
+		l.outcomes[r.ActionID] = ""
+	case "action_confirmed", "action_cancelled", "action_unresolved", "action_reconciled", "action_rejected":
 		l.actions[r.ActionID] = r.State
+		l.outcomes[r.ActionID] = r.Outcome
 		for _, j := range l.jobs {
 			if _, ok := j.Actions[r.ActionID]; ok {
 				j.Actions[r.ActionID] = r.State
+				j.Outcomes[r.ActionID] = r.Outcome
 			}
 		}
 	case "ticket_consumed":
@@ -224,29 +247,48 @@ func (l *Ledger) ensureJobLocked(id string) *jobState {
 	if j, ok := l.jobs[id]; ok {
 		return j
 	}
-	j := &jobState{Protocol: JobOpen, Actions: map[string]string{}}
+	j := &jobState{Protocol: JobOpen, Actions: map[string]string{}, ActionName: map[string]string{}, Outcomes: map[string]string{}}
 	l.jobs[id] = j
 	return j
 }
 
 func (l *Ledger) appendLocked(kind, jobID, actionID, state, evidence string, drain DrainResult) error {
-	r := Record{Seq: uint64(len(l.records) + 1), PrevHash: l.lastHash, Kind: kind, At: time.Now().UTC(), InstanceID: l.instanceID, JobID: jobID, ActionID: actionID, State: state, Evidence: evidence, OpsIssued: kind == "ops_issued", Drain: drain}
+	return l.appendRecordLocked(kind, jobID, actionID, state, "", evidence, drain)
+}
+
+func (l *Ledger) appendActionLocked(kind, jobID, actionID, state, outcome, evidence string) error {
+	return l.appendRecordLocked(kind, jobID, actionID, state, outcome, evidence, DrainResult{})
+}
+
+func (l *Ledger) appendRecordLocked(kind, jobID, actionID, state, outcome, evidence string, drain DrainResult) error {
+	r := Record{Seq: uint64(len(l.records) + 1), PrevHash: l.lastHash, Kind: kind, At: time.Now().UTC(), InstanceID: l.instanceID, JobID: jobID, ActionID: actionID, State: state, Outcome: outcome, Evidence: evidence, OpsIssued: kind == "ops_issued", Drain: drain}
 	r.Hash = recordHash(r)
 	b, err := json.Marshal(r)
 	if err != nil {
 		return err
 	}
-	if _, err := l.file.Write(append(b, '\n')); err != nil {
-		return err
+	if l.poisoned {
+		return ErrPersistence
+	}
+	line := append(b, '\n')
+	n, err := l.file.Write(line)
+	if err != nil || n != len(line) {
+		l.poisoned = true
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+		return fmt.Errorf("%w: WAL write: %v", ErrPersistence, err)
 	}
 	if err := l.file.Sync(); err != nil {
-		return err
+		l.poisoned = true
+		return fmt.Errorf("%w: WAL fsync: %v", ErrPersistence, err)
 	}
 	l.apply(&r)
 	l.lastHash = r.Hash
 	if kind == "ops_issued" && l.issuedMarker != "" {
 		if err := writeIssuedMarker(l.issuedMarker); err != nil {
-			return err
+			l.poisoned = true
+			return fmt.Errorf("%w: ops-issued marker: %v", ErrPersistence, err)
 		}
 	}
 	return nil
@@ -266,7 +308,13 @@ func (l *Ledger) EnsureJob(jobID string) error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.closed || l.instance != InstanceActive {
+	if l.closed {
+		return ErrClosed
+	}
+	if l.poisoned {
+		return ErrPersistence
+	}
+	if l.instance != InstanceActive {
 		return ErrClosed
 	}
 	if j, ok := l.jobs[jobID]; ok && j.Protocol != JobOpen {
@@ -287,7 +335,13 @@ func (l *Ledger) IssueTicket(jobID, action string, ttl time.Duration) (string, e
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.closed || l.instance != InstanceActive {
+	if l.closed {
+		return "", ErrClosed
+	}
+	if l.poisoned {
+		return "", ErrPersistence
+	}
+	if l.instance != InstanceActive {
 		return "", ErrClosed
 	}
 	j, ok := l.jobs[jobID]
@@ -303,23 +357,42 @@ func (l *Ledger) IssueTicket(jobID, action string, ttl time.Duration) (string, e
 }
 
 // Prepare verifies and consumes a ticket, then durably records PREPARED. The
-// returned lease must be confirmed or cancelled; a crash instead leaves an
-// action that recovery marks UNRESOLVED.
+// returned lease must be confirmed, cancelled or marked unresolved; a crash
+// instead leaves an action that recovery marks UNRESOLVED.
 func (l *Ledger) Prepare(raw string) (*Lease, error) {
+	return l.PrepareForJob("", raw, "")
+}
+
+// PrepareForJob adds the socket identity and optional canonical action check to
+// Prepare. A ticket copied from job A to job B therefore cannot be admitted on
+// B's socket, even though its HMAC is valid.
+func (l *Ledger) PrepareForJob(jobID, raw, expectedAction string) (*Lease, error) {
 	ticket, err := ParseTicket(l.secret, raw)
 	if err != nil {
 		return nil, err
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.closed || l.instance != InstanceActive {
+	if l.closed {
 		return nil, ErrClosed
 	}
-	if ticket.InstanceID != l.instanceID {
+	if l.poisoned {
+		return nil, ErrPersistence
+	}
+	if l.instance != InstanceActive {
+		return nil, ErrClosed
+	}
+	if ticket.InstanceID != l.instanceID || (jobID != "" && ticket.JobID != jobID) {
+		return nil, ErrInvalidTicket
+	}
+	if expectedAction != "" && ticket.Action != expectedAction {
 		return nil, ErrInvalidTicket
 	}
 	if l.consumed[ticket.ActionID] {
 		return nil, ErrTicketConsumed
+	}
+	if expectedAction == "" && managedAction(ticket.Action) {
+		return nil, fmt.Errorf("%w: typed action requires its gateway executor", ErrActionRejected)
 	}
 	j, ok := l.jobs[ticket.JobID]
 	if !ok || j.Protocol != JobOpen {
@@ -334,6 +407,44 @@ func (l *Ledger) Prepare(raw string) (*Lease, error) {
 	return &Lease{ledger: l, actionID: ticket.ActionID, jobID: ticket.JobID}, nil
 }
 
+// RejectTicket consumes a matching ticket and records a durable refusal without
+// creating a PREPARED action or submitting a host job. It is used for whitelist
+// failures so a rejected ticket cannot be replayed after an audit decision.
+func (l *Ledger) RejectTicket(jobID, raw, reason string) error {
+	if strings.TrimSpace(reason) == "" {
+		return fmt.Errorf("rejection reason is required")
+	}
+	ticket, err := ParseTicket(l.secret, raw)
+	if err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return ErrClosed
+	}
+	if l.poisoned {
+		return ErrPersistence
+	}
+	if l.instance != InstanceActive {
+		return ErrClosed
+	}
+	if ticket.InstanceID != l.instanceID || ticket.JobID != jobID {
+		return ErrInvalidTicket
+	}
+	if l.consumed[ticket.ActionID] {
+		return ErrTicketConsumed
+	}
+	j, ok := l.jobs[jobID]
+	if !ok || j.Protocol != JobOpen {
+		return ErrClosed
+	}
+	if err := l.appendLocked("ticket_consumed", jobID, ticket.ActionID, "", "", DrainResult{}); err != nil {
+		return err
+	}
+	return l.appendActionLocked("action_rejected", jobID, ticket.ActionID, ActionCancelled, string(OutcomeRejected), reason)
+}
+
 // Lease is one admitted action. Complete and Cancel are idempotent for an
 // ack lost after the terminal WAL record was fsynced.
 type Lease struct {
@@ -343,19 +454,41 @@ type Lease struct {
 }
 
 func (l *Lease) Complete(evidence string) error {
-	return l.ledger.finish(l.actionID, l.jobID, ActionConfirmed, evidence)
-}
-func (l *Lease) Cancel(evidence string) error {
-	return l.ledger.finish(l.actionID, l.jobID, ActionCancelled, evidence)
+	return l.CompleteOutcome(OutcomeSuccess, evidence)
 }
 
-func (l *Ledger) finish(actionID, jobID, state, evidence string) error {
+// CompleteOutcome records a deterministic success, failure or skip while
+// keeping the action in the confirmed drain bucket.
+func (l *Lease) CompleteOutcome(outcome JobOutcome, evidence string) error {
+	if outcome != OutcomeSuccess && outcome != OutcomeFailed && outcome != OutcomeSkipped {
+		return fmt.Errorf("invalid confirmed outcome %q", outcome)
+	}
+	return l.ledger.finish(l.actionID, l.jobID, ActionConfirmed, string(outcome), evidence)
+}
+
+func (l *Lease) Cancel(evidence string) error {
+	return l.ledger.finish(l.actionID, l.jobID, ActionCancelled, string(OutcomeRejected), evidence)
+}
+
+// Unresolve records that the protocol ended without evidence that the host
+// execution domain stopped. It is intentionally not a successful terminal ack.
+func (l *Lease) Unresolve(evidence string) error {
+	return l.ledger.finish(l.actionID, l.jobID, ActionUnresolved, string(OutcomeUnresolved), evidence)
+}
+
+func (l *Ledger) finish(actionID, jobID, state, outcome, evidence string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.finishLocked(actionID, jobID, state, evidence)
+	if l.closed {
+		return ErrClosed
+	}
+	if l.poisoned {
+		return ErrPersistence
+	}
+	return l.finishLocked(actionID, jobID, state, outcome, evidence)
 }
 
-func (l *Ledger) finishLocked(actionID, jobID, state, evidence string) error {
+func (l *Ledger) finishLocked(actionID, jobID, state, outcome, evidence string) error {
 	if current := l.actions[actionID]; current == state {
 		return nil
 	} else if current != ActionPrepared {
@@ -364,8 +497,10 @@ func (l *Ledger) finishLocked(actionID, jobID, state, evidence string) error {
 	kind := "action_confirmed"
 	if state == ActionCancelled {
 		kind = "action_cancelled"
+	} else if state == ActionUnresolved {
+		kind = "action_unresolved"
 	}
-	return l.appendLocked(kind, jobID, actionID, state, evidence, DrainResult{})
+	return l.appendActionLocked(kind, jobID, actionID, state, outcome, evidence)
 }
 
 // CompleteAction finishes an action on its bound job socket. The job match is
@@ -375,6 +510,9 @@ func (l *Ledger) CompleteAction(jobID, actionID, state, evidence string) error {
 	defer l.mu.Unlock()
 	if l.closed {
 		return ErrClosed
+	}
+	if l.poisoned {
+		return ErrPersistence
 	}
 	job := l.jobs[jobID]
 	if job == nil {
@@ -386,7 +524,37 @@ func (l *Ledger) CompleteAction(jobID, actionID, state, evidence string) error {
 	if state != ActionConfirmed && state != ActionCancelled {
 		return fmt.Errorf("invalid completion state")
 	}
-	return l.finishLocked(actionID, jobID, state, evidence)
+	if managedAction(job.ActionName[actionID]) {
+		return fmt.Errorf("%w: typed action requires its gateway executor", ErrActionRejected)
+	}
+	return l.finishLocked(actionID, jobID, state, "", evidence)
+}
+
+// MarkUnresolved is the job-socket acknowledgement used when a worker loses
+// contact with the host executor. It cannot be used for another job's action.
+func (l *Ledger) MarkUnresolved(jobID, actionID, evidence string) error {
+	if strings.TrimSpace(evidence) == "" {
+		return fmt.Errorf("unresolved evidence is required")
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return ErrClosed
+	}
+	if l.poisoned {
+		return ErrPersistence
+	}
+	job := l.jobs[jobID]
+	if job == nil {
+		return fmt.Errorf("unknown job %s", jobID)
+	}
+	if _, ok := job.Actions[actionID]; !ok {
+		return fmt.Errorf("action %s does not belong to job %s", actionID, jobID)
+	}
+	if managedAction(job.ActionName[actionID]) {
+		return fmt.Errorf("%w: typed action requires its gateway executor", ErrActionRejected)
+	}
+	return l.finishLocked(actionID, jobID, ActionUnresolved, string(OutcomeUnresolved), evidence)
 }
 
 // JobProtocol reports the current protocol state for socket lifecycle checks.
@@ -417,6 +585,9 @@ func (l *Ledger) BeginTerminal(jobID string) error {
 	if l.closed || l.instance == InstanceRetired {
 		return ErrClosed
 	}
+	if l.poisoned {
+		return ErrPersistence
+	}
 	j, ok := l.jobs[jobID]
 	if !ok {
 		return fmt.Errorf("unknown job %s", jobID)
@@ -436,6 +607,10 @@ func (l *Ledger) DrainTerminal(ctx context.Context, jobID string, domainEmpty fu
 	if l.closed || l.instance == InstanceRetired {
 		l.mu.Unlock()
 		return DrainResult{}, ErrClosed
+	}
+	if l.poisoned {
+		l.mu.Unlock()
+		return DrainResult{}, ErrPersistence
 	}
 	j, ok := l.jobs[jobID]
 	if !ok {
@@ -499,12 +674,19 @@ func (l *Ledger) drainLocked(jobID string) DrainResult {
 		switch state {
 		case ActionConfirmed:
 			d.Confirmed++
+			switch l.jobs[jobID].Outcomes[id] {
+			case string(OutcomeFailed):
+				d.Failed++
+			case string(OutcomeSkipped):
+				d.Skipped++
+			}
 		case ActionCancelled:
 			d.Cancelled++
 		case ActionUnresolved:
 			d.Unresolved = append(d.Unresolved, id)
 		}
 	}
+	sort.Strings(d.Unresolved)
 	return d
 }
 
@@ -522,6 +704,9 @@ func (l *Ledger) Reconcile(actionID, state, evidence string) error {
 	if l.closed || l.instance == InstanceRetired {
 		return ErrClosed
 	}
+	if l.poisoned {
+		return ErrPersistence
+	}
 	jobID := ""
 	for id, j := range l.jobs {
 		if _, ok := j.Actions[actionID]; ok {
@@ -529,10 +714,13 @@ func (l *Ledger) Reconcile(actionID, state, evidence string) error {
 			break
 		}
 	}
+	if l.actions[actionID] == state {
+		return nil
+	}
 	if l.actions[actionID] != ActionUnresolved {
 		return fmt.Errorf("action %s is not unresolved", actionID)
 	}
-	return l.appendLocked("action_reconciled", jobID, actionID, state, evidence, DrainResult{})
+	return l.appendActionLocked("action_reconciled", jobID, actionID, state, "reconciled", evidence)
 }
 
 // Retire permanently closes the old id. It refuses to produce a migration
@@ -551,6 +739,9 @@ func (l *Ledger) BeginRetire() error {
 	if l.closed || l.instance == InstanceRetired {
 		return ErrClosed
 	}
+	if l.poisoned {
+		return ErrPersistence
+	}
 	if l.instance == InstanceActive {
 		return l.appendLocked("instance_retiring", "", "", InstanceRetiring, "", DrainResult{})
 	}
@@ -561,6 +752,10 @@ func (l *Ledger) BeginRetire() error {
 // publishes the migration proof.
 func (l *Ledger) FinishRetire(ctx context.Context, domainEmpty func() (bool, error)) (MigrationProof, error) {
 	l.mu.Lock()
+	if l.poisoned {
+		l.mu.Unlock()
+		return MigrationProof{}, ErrPersistence
+	}
 	if l.instance == InstanceRetired {
 		proof := MigrationProof{InstanceID: l.instanceID, LedgerHash: l.lastHash, RetiredAt: l.records[len(l.records)-1].At}
 		l.mu.Unlock()
@@ -577,7 +772,7 @@ func (l *Ledger) FinishRetire(ctx context.Context, domainEmpty func() (bool, err
 	defer ticker.Stop()
 	for {
 		l.mu.Lock()
-		blocked := len(l.unresolvedLocked()) != 0
+		blocked := len(l.unresolvedLocked()) != 0 || l.preparedLocked()
 		l.mu.Unlock()
 		if !blocked {
 			break
@@ -609,6 +804,15 @@ func (l *Ledger) FinishRetire(ctx context.Context, domainEmpty func() (bool, err
 	return MigrationProof{InstanceID: l.instanceID, LedgerHash: l.lastHash, RetiredAt: time.Now().UTC()}, nil
 }
 
+func (l *Ledger) preparedLocked() bool {
+	for _, state := range l.actions {
+		if state == ActionPrepared {
+			return true
+		}
+	}
+	return false
+}
+
 func (l *Ledger) unresolvedLocked() []string {
 	var out []string
 	for id, state := range l.actions {
@@ -616,6 +820,7 @@ func (l *Ledger) unresolvedLocked() []string {
 			out = append(out, id)
 		}
 	}
+	sort.Strings(out)
 	return out
 }
 
@@ -662,13 +867,20 @@ func (l *Ledger) Close() error {
 		return nil
 	}
 	l.closed = true
-	if err := l.file.Sync(); err != nil {
-		return err
+	syncErr := l.file.Sync()
+	closeErr := l.file.Close()
+	lockErr := l.lockFile.Close()
+	if syncErr != nil {
+		return syncErr
 	}
-	if err := l.file.Close(); err != nil {
-		return err
+	if closeErr != nil {
+		return closeErr
 	}
-	return l.lockFile.Close()
+	return lockErr
+}
+
+func managedAction(action string) bool {
+	return strings.HasPrefix(action, "systemd/") || strings.HasPrefix(action, "script/")
 }
 
 func safeID(id string) bool {
@@ -687,16 +899,27 @@ func writeIssuedMarker(path string) error {
 	if err := os.WriteFile(tmp, []byte("true\n"), 0o600); err != nil {
 		return err
 	}
-	if f, err := os.Open(tmp); err == nil {
-		_ = f.Sync()
+	f, err := os.Open(tmp)
+	if err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
 		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		return err
 	}
-	if d, err := os.Open(filepath.Dir(path)); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
 	}
-	return nil
+	if err := d.Sync(); err != nil {
+		_ = d.Close()
+		return err
+	}
+	return d.Close()
 }

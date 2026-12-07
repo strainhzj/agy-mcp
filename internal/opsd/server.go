@@ -26,18 +26,29 @@ type Config struct {
 	JobSocketDir    string
 	HistoryDir      string
 	OpsIssuedMarker string
-	DomainEmpty     func() (bool, error)
-	JobDomainEmpty  func(string) (bool, error)
+	// AccessCeiling must be "ops". RO/RW deployments must not construct this
+	// gateway or expose any ops socket.
+	AccessCeiling    string
+	SystemdPath      string
+	SystemdGraph     UnitGraph
+	Systemd          SystemdExecutor
+	ScriptRoot       string
+	ScriptSpecs      []ScriptSpec
+	ScriptRunner     ScriptExecutor
+	ScriptHelperPath string
+	DomainEmpty      func() (bool, error)
+	JobDomainEmpty   func(string) (bool, error)
 }
 
 // Server exposes ctl.sock to the outer control plane and one Unix socket per
 // ops job to workers. Filesystem permissions are the ctl boundary; job
 // requests additionally require a job-bound one-time HMAC ticket.
 type Server struct {
-	cfg    Config
-	ledger *Ledger
-	mu     sync.Mutex
-	jobs   map[string]*jobSocket
+	cfg     Config
+	ledger  *Ledger
+	gateway *Gateway
+	mu      sync.Mutex
+	jobs    map[string]*jobSocket
 }
 
 type jobSocket struct {
@@ -47,19 +58,31 @@ type jobSocket struct {
 
 // NewServer opens the authoritative ledger and prepares the service.
 func NewServer(cfg Config) (*Server, error) {
+	if cfg.AccessCeiling != "ops" {
+		return nil, fmt.Errorf("ops gateway disabled for access ceiling %q; only the ops ceiling may expose an ops socket", cfg.AccessCeiling)
+	}
 	if cfg.DomainEmpty == nil || cfg.JobDomainEmpty == nil {
 		return nil, fmt.Errorf("instance and per-job domain-empty checkers are required")
 	}
-	if !filepath.IsAbs(cfg.ControlSocket) || !filepath.IsAbs(cfg.JobSocketDir) {
-		return nil, fmt.Errorf("socket paths must be absolute")
+	if !filepath.IsAbs(cfg.ControlSocket) || !filepath.IsAbs(cfg.JobSocketDir) || !filepath.IsAbs(cfg.LedgerDir) || !filepath.IsAbs(cfg.HistoryDir) {
+		return nil, fmt.Errorf("state and socket paths must be absolute")
+	}
+	if cfg.OpsIssuedMarker == "" || !filepath.IsAbs(cfg.OpsIssuedMarker) {
+		return nil, fmt.Errorf("ops-issued marker must be an absolute path")
+	}
+	for name, path := range map[string]string{"systemd path": cfg.SystemdPath, "script root": cfg.ScriptRoot, "script helper path": cfg.ScriptHelperPath} {
+		if path != "" && !filepath.IsAbs(path) {
+			return nil, fmt.Errorf("%s must be absolute", name)
+		}
+	}
+	for _, dir := range []string{filepath.Dir(cfg.ControlSocket), cfg.JobSocketDir, cfg.HistoryDir, filepath.Dir(cfg.OpsIssuedMarker)} {
+		if err := ensurePrivateDir(dir); err != nil {
+			return nil, err
+		}
 	}
 	ledger, err := OpenLedger(cfg.LedgerDir, cfg.InstanceID, cfg.Secret)
 	if err != nil {
 		return nil, err
-	}
-	if cfg.OpsIssuedMarker == "" || !filepath.IsAbs(cfg.OpsIssuedMarker) {
-		ledger.Close()
-		return nil, fmt.Errorf("ops-issued marker must be an absolute path")
 	}
 	ledger.SetIssuedMarker(cfg.OpsIssuedMarker)
 	if ledger.OpsIssued() {
@@ -72,11 +95,39 @@ func NewServer(cfg Config) (*Server, error) {
 		ledger.Close()
 		return nil, err
 	}
-	return &Server{cfg: cfg, ledger: ledger, jobs: map[string]*jobSocket{}}, nil
+	if cfg.Systemd == nil && cfg.SystemdPath != "" {
+		if cfg.SystemdGraph == nil {
+			cfg.SystemdGraph = CommandSystemd{Path: cfg.SystemdPath}
+		}
+		cfg.Systemd = CommandSystemd{Path: cfg.SystemdPath, Graph: cfg.SystemdGraph}
+	}
+	if cfg.ScriptRunner == nil && cfg.ScriptHelperPath != "" {
+		cfg.ScriptRunner = NewExecScriptRunner(cfg.ScriptHelperPath)
+	}
+	scripts, err := NewScriptRegistry(cfg.ScriptRoot, cfg.ScriptRunner)
+	if err != nil {
+		ledger.Close()
+		return nil, err
+	}
+	for _, spec := range cfg.ScriptSpecs {
+		if _, err := scripts.Register(spec); err != nil {
+			ledger.Close()
+			return nil, err
+		}
+	}
+	gateway, err := NewGateway(ledger, cfg.SystemdGraph, cfg.Systemd, scripts)
+	if err != nil {
+		ledger.Close()
+		return nil, err
+	}
+	return &Server{cfg: cfg, ledger: ledger, gateway: gateway, jobs: map[string]*jobSocket{}}, nil
 }
 
 // Ledger exposes the read-only state to the control-plane integration.
 func (s *Server) Ledger() *Ledger { return s.ledger }
+
+// Gateway exposes the W3 execution surface to in-process supervisor tests.
+func (s *Server) Gateway() *Gateway { return s.gateway }
 
 // Start serves until ctx is cancelled. It refuses stale sockets only after
 // the exclusive ledger writer lock has been acquired.
@@ -131,7 +182,7 @@ func (s *Server) controlHandler() http.Handler {
 			writeError(w, err)
 			return
 		}
-		if err := s.ledger.EnsureJob(in.JobID); err != nil {
+		if err := s.gateway.WithSerial(func() error { return s.ledger.EnsureJob(in.JobID) }); err != nil {
 			writeError(w, err)
 			return
 		}
@@ -149,7 +200,7 @@ func (s *Server) controlHandler() http.Handler {
 			writeError(w, err)
 			return
 		}
-		if err := s.ledger.BeginTerminal(in.JobID); err != nil {
+		if err := s.gateway.WithSerial(func() error { return s.ledger.BeginTerminal(in.JobID) }); err != nil {
 			writeError(w, err)
 			return
 		}
@@ -172,14 +223,14 @@ func (s *Server) controlHandler() http.Handler {
 			writeError(w, err)
 			return
 		}
-		if err := s.ledger.Reconcile(in.ActionID, in.State, in.Evidence); err != nil {
+		if err := s.gateway.WithSerial(func() error { return s.ledger.Reconcile(in.ActionID, in.State, in.Evidence) }); err != nil {
 			writeError(w, err)
 			return
 		}
 		writeJSON(w, map[string]bool{"ok": true})
 	})
 	mux.HandleFunc("POST /retire", func(w http.ResponseWriter, r *http.Request) {
-		if err := s.ledger.BeginRetire(); err != nil {
+		if err := s.gateway.WithSerial(func() error { return s.ledger.BeginRetire() }); err != nil {
 			writeError(w, err)
 			return
 		}
@@ -212,20 +263,43 @@ func (s *Server) jobHandler(jobID string) http.Handler {
 			return
 		}
 		var in struct {
-			JobID  string `json:"job_id"`
-			Action string `json:"action"`
-			TTL    int64  `json:"ttl_seconds"`
+			JobID  string     `json:"job_id"`
+			Action string     `json:"action,omitempty"`
+			Kind   ActionKind `json:"kind,omitempty"`
+			Unit   string     `json:"unit,omitempty"`
+			Script string     `json:"script,omitempty"`
+			TTL    int64      `json:"ttl_seconds"`
 		}
 		if err := decodeRequest(r, &in); err != nil {
 			writeError(w, err)
 			return
 		}
-		if in.JobID != jobID || in.TTL <= 0 {
+		if in.JobID != jobID || in.TTL <= 0 ||
+			(in.Kind != "" && in.Script != "") ||
+			(in.Action != "" && (in.Kind != "" || in.Script != "")) {
 			writeError(w, ErrInvalidTicket)
 			return
 		}
-		ticket, err := s.ledger.IssueTicket(jobID, in.Action, time.Duration(in.TTL)*time.Second)
-		if err != nil {
+		var ticket string
+		issue := func() error {
+			ttl := time.Duration(in.TTL) * time.Second
+			switch {
+			case in.Kind != "":
+				action := SystemdAction{Kind: in.Kind, Unit: in.Unit}
+				var err error
+				ticket, err = s.gateway.IssueSystemdTicket(jobID, action, ttl)
+				return err
+			case in.Script != "":
+				var err error
+				ticket, err = s.gateway.IssueScriptTicket(jobID, in.Script, ttl)
+				return err
+			default:
+				var err error
+				ticket, err = s.gateway.IssueLegacyTicket(jobID, in.Action, ttl)
+				return err
+			}
+		}
+		if err := issue(); err != nil {
 			writeError(w, err)
 			return
 		}
@@ -242,17 +316,78 @@ func (s *Server) jobHandler(jobID string) http.Handler {
 			writeError(w, err)
 			return
 		}
-		lease, err := s.ledger.Prepare(in.Ticket)
+		var actionID string
+		if err := s.gateway.WithSerial(func() error {
+			lease, err := s.ledger.PrepareForJob(jobID, in.Ticket, "")
+			if err != nil {
+				return err
+			}
+			actionID = lease.actionID
+			return nil
+		}); err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, map[string]string{"action_id": actionID})
+	})
+	mux.HandleFunc("POST /systemd/execute", func(w http.ResponseWriter, r *http.Request) {
+		if !requireOpen(w, r) {
+			return
+		}
+		var in struct {
+			Ticket string     `json:"ticket"`
+			Kind   ActionKind `json:"kind"`
+			Unit   string     `json:"unit"`
+		}
+		if err := decodeRequest(r, &in); err != nil {
+			writeError(w, err)
+			return
+		}
+		result, err := s.gateway.ExecuteSystemd(r.Context(), jobID, in.Ticket, SystemdAction{Kind: in.Kind, Unit: in.Unit})
 		if err != nil {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, map[string]string{"action_id": lease.actionID})
+		writeJSON(w, result)
+	})
+	mux.HandleFunc("POST /script/execute", func(w http.ResponseWriter, r *http.Request) {
+		if !requireOpen(w, r) {
+			return
+		}
+		var in struct {
+			Ticket string `json:"ticket"`
+			Name   string `json:"name"`
+		}
+		if err := decodeRequest(r, &in); err != nil {
+			writeError(w, err)
+			return
+		}
+		result, err := s.gateway.ExecuteScript(r.Context(), jobID, in.Ticket, in.Name)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, result)
 	})
 	mux.HandleFunc("POST /complete", func(w http.ResponseWriter, r *http.Request) { s.actionHandler(jobID, ActionConfirmed, w, r) })
 	mux.HandleFunc("POST /cancel", func(w http.ResponseWriter, r *http.Request) { s.actionHandler(jobID, ActionCancelled, w, r) })
+	mux.HandleFunc("POST /unresolved", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ActionID string `json:"action_id"`
+			Evidence string `json:"evidence"`
+		}
+		if err := decodeRequest(r, &in); err != nil {
+			writeError(w, err)
+			return
+		}
+		if err := s.gateway.WithSerial(func() error { return s.ledger.MarkUnresolved(jobID, in.ActionID, in.Evidence) }); err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, map[string]bool{"ok": true})
+	})
 	mux.HandleFunc("POST /terminal", func(w http.ResponseWriter, r *http.Request) {
-		if err := s.ledger.BeginTerminal(jobID); err != nil {
+		if err := s.gateway.WithSerial(func() error { return s.ledger.BeginTerminal(jobID) }); err != nil {
 			writeError(w, err)
 			return
 		}
@@ -280,7 +415,7 @@ func (s *Server) actionHandler(jobID, state string, w http.ResponseWriter, r *ht
 		writeError(w, err)
 		return
 	}
-	if err := s.ledger.CompleteAction(jobID, in.ActionID, state, in.Evidence); err != nil {
+	if err := s.gateway.WithSerial(func() error { return s.ledger.CompleteAction(jobID, in.ActionID, state, in.Evidence) }); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -348,6 +483,20 @@ func (s *Server) closeAllJobs() {
 
 func (s *Server) jobSocketPath(jobID string) string {
 	return filepath.Join(s.cfg.JobSocketDir, jobID+".sock")
+}
+
+func ensurePrivateDir(path string) error {
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		return err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("directory %s must be private", path)
+	}
+	return nil
 }
 
 func (s *Server) archiveProof(proof MigrationProof) error {

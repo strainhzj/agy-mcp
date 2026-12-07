@@ -107,6 +107,84 @@ func w1EnvV2(t *testing.T) map[string]string {
 	return env
 }
 
+// TestResolveW1bParameterRelaxation pins the two independent W1b opt-ins at
+// the configuration boundary. A writable copy may open either control alone
+// or both, while the v1 snapshot rejects both opt-outs.
+func TestResolveW1bParameterRelaxation(t *testing.T) {
+	t.Run("inline schema only", func(t *testing.T) {
+		env := w1EnvV2(t)
+		env[EnvInlineJSONSchemaOnly] = "true"
+		c, err := resolveFor(t, env)
+		if err != nil {
+			t.Fatalf("resolve: %v", err)
+		}
+		if !c.Policy.WritableParametersAllowed() || c.Policy.DisableJSONSchema {
+			t.Fatalf("inline-only policy = %+v, want writable schema enabled", c.Policy)
+		}
+		if c.Policy.Mode.DisableClientMode == false {
+			t.Fatal("inline-only opt-in changed client mode")
+		}
+	})
+
+	t.Run("client mode only", func(t *testing.T) {
+		env := w1EnvV2(t)
+		env[EnvDisableMode] = "false"
+		env[EnvAllowedModes] = "accept-edits,review"
+		c, err := resolveFor(t, env)
+		if err != nil {
+			t.Fatalf("resolve: %v", err)
+		}
+		if c.Policy.Mode.DisableClientMode || len(c.Policy.Mode.AllowedModes) != 2 {
+			t.Fatalf("mode-only policy = %+v, want client mode with two whitelist values", c.Policy.Mode)
+		}
+		if !c.Policy.DisableJSONSchema {
+			t.Fatal("mode-only opt-in changed json_schema")
+		}
+	})
+
+	t.Run("both independent opt-ins", func(t *testing.T) {
+		env := w1EnvV2(t)
+		env[EnvInlineJSONSchemaOnly] = "true"
+		env[EnvDisableMode] = "false"
+		env[EnvAllowedModes] = "accept-edits"
+		c, err := resolveFor(t, env)
+		if err != nil {
+			t.Fatalf("resolve: %v", err)
+		}
+		if c.Policy.DisableJSONSchema || c.Policy.Mode.DisableClientMode {
+			t.Fatalf("combined policy = %+v, want both controls open", c.Policy)
+		}
+	})
+
+	t.Run("mode opt-in requires whitelist", func(t *testing.T) {
+		env := w1EnvV2(t)
+		env[EnvDisableMode] = "false"
+		if _, err := resolveFor(t, env); err == nil || !strings.Contains(err.Error(), EnvAllowedModes) {
+			t.Fatalf("missing mode whitelist = %v, want an %s refusal", err, EnvAllowedModes)
+		}
+	})
+
+	t.Run("snapshot rejects both opt-outs", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			set  map[string]string
+		}{
+			{"inline schema", map[string]string{EnvInlineJSONSchemaOnly: "true"}},
+			{"client mode", map[string]string{EnvDisableMode: "false", EnvAllowedModes: "accept-edits"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				env := piEnv(t)
+				for name, value := range tc.set {
+					env[name] = value
+				}
+				if _, err := resolveFor(t, env); err == nil {
+					t.Fatal("snapshot accepted a W1b opt-out")
+				}
+			})
+		}
+	})
+}
+
 // TestResolveWriteInstanceRequiresACL pins the design rule (section 4.2-2):
 // a ceiling above read-only cannot resolve callers without the ACL table, so
 // the start is refused; the same environment with a valid table resolves and

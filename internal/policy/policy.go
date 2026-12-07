@@ -23,8 +23,9 @@ import (
 )
 
 // ProfilePi names the protected single-project deployment profile. A pi
-// instance serves one project snapshot, requires HTTP bearer auth, refuses
-// session continuation and json_schema, and is expected to run under a
+// instance serves one project snapshot or controlled writable workspace,
+// requires HTTP bearer auth, refuses session continuation and (unless W1b
+// opens inline-only schemas) json_schema, and is expected to run under a
 // controlled OS-isolated launcher (see the deployment docs). The profile name
 // is the value of the AGY_MCP_PROFILE environment variable.
 const ProfilePi = "pi"
@@ -70,10 +71,9 @@ const MaxTimeoutCeiling = 24 * time.Hour
 //
 // The mode parameter is untrusted input: it reaches the CLI verbatim when it
 // is accepted, and a mode that changes what agy is allowed to do is exactly
-// the kind of knob a confused deputy must not hold. So the default is that a
-// protected server removes the field from its schema and refuses any request
-// carrying the key at all (an empty string, null, or a non-string all
-// included), and the server alone decides whether --mode is passed.
+// the kind of knob a confused deputy must not hold. Protected snapshot and
+// read-only instances remove it from their schema; a writable instance may
+// expose it only when the deployment supplies an explicit whitelist.
 type ModePolicy struct {
 	// DisableClientMode removes the mode field from the tool schema and
 	// refuses any request carrying the key. AGY_MCP_DISABLE_MODE.
@@ -82,11 +82,8 @@ type ModePolicy struct {
 	// at all. Empty means no --mode flag. A non-empty value must appear in
 	// AllowedModes.
 	FixedMode string
-	// AllowedModes is the static whitelist FixedMode is checked against. It is
-	// deliberately empty until the agy behavior a mode selects has been
-	// measured (see the plan's T1 boundary note): a mode that changes tool
-	// permissions or write gating is a security-relevant claim, and an
-	// unmeasured value must not enter the whitelist.
+	// AllowedModes is the static whitelist for FixedMode and, when client mode
+	// is enabled on a writable protected instance, for the request's mode.
 	AllowedModes []string
 }
 
@@ -112,6 +109,25 @@ func (m ModePolicy) Validate() error {
 	}
 	if !slices.Contains(m.AllowedModes, m.FixedMode) {
 		return fmt.Errorf("fixed mode %q is not in the whitelist (%s)", m.FixedMode, strings.Join(m.AllowedModes, ", "))
+	}
+	return nil
+}
+
+// CheckClientMode validates a caller-supplied mode for a protected writable
+// instance. An empty value represents an omitted optional field to callers
+// that already passed the raw JSON presence check.
+func (m ModePolicy) CheckClientMode(mode string) error {
+	if mode == "" {
+		return nil
+	}
+	if m.DisableClientMode {
+		return fmt.Errorf("mode is not accepted by this server; the server decides whether agy runs with a mode")
+	}
+	if len(m.AllowedModes) == 0 {
+		return fmt.Errorf("mode %q is not allowed: the client-mode whitelist is empty", mode)
+	}
+	if !slices.Contains(m.AllowedModes, mode) {
+		return fmt.Errorf("mode %q is not in the client-mode whitelist (%s)", mode, strings.Join(m.AllowedModes, ", "))
 	}
 	return nil
 }
@@ -145,8 +161,9 @@ type Policy struct {
 	// AGY_MCP_DISABLE_SKIP_PERMISSIONS.
 	DisableSkipPermissions bool
 	// InlineJSONSchemaOnly restricts json_schema to an inline JSON object,
-	// refusing file paths and non-object JSON. A protected profile refuses
-	// json_schema entirely before this check ever applies.
+	// refusing file paths and non-object JSON. On a writable protected
+	// instance it is the explicit opt-in for the schema field; snapshots and
+	// read-only instances keep json_schema disabled.
 	// AGY_MCP_INLINE_JSON_SCHEMA_ONLY.
 	InlineJSONSchemaOnly bool
 	// SessionPolicy is the session access policy; see the SessionPolicy type.
@@ -229,8 +246,9 @@ type Policy struct {
 	// the deployment names a threshold. AGY_MCP_WORKSPACE_MIN_FREE.
 	WorkspaceMinFreeBytes int64
 	// DisableJSONSchema refuses every non-empty json_schema, including a valid
-	// inline object. The pi profile sets it; other deployments use
-	// InlineJSONSchemaOnly for the softer rule.
+	// inline object. Protected normalization derives it from the writable
+	// capability and InlineJSONSchemaOnly; other deployments may set it
+	// directly.
 	DisableJSONSchema bool
 	// AllowedHosts is the HTTP Host header allowlist a protected instance
 	// enforces (AGY_MCP_HTTP_ALLOWED_HOSTS). It must name the published
@@ -245,9 +263,18 @@ type Policy struct {
 func (p Policy) Restricted() bool { return len(p.AllowedRoots) > 0 }
 
 // Protected reports whether the policy selected a protected deployment
-// profile. Only a protected instance records and verifies per-job ownership
-// and refuses json_schema outright.
+// profile. A protected instance records and verifies per-job ownership.
 func (p Policy) Protected() bool { return p.Profile == ProfilePi }
+
+// WritableParametersAllowed is the single W1b capability gate. Parameter
+// relaxation is available only on a protected non-snapshot deployment whose
+// manifest ceiling can actually grant workspace-write or ops access.
+func (p Policy) WritableParametersAllowed() bool {
+	if !p.Protected() || (p.WorkspaceKind != WorkspaceKindCopy && p.WorkspaceKind != WorkspaceKindLive) {
+		return false
+	}
+	return p.AccessCeiling == AccessWorkspaceWrite || p.AccessCeiling == AccessOps
+}
 
 // SessionsAllowed reports whether conversation identifiers may flow to and
 // from callers. Under managed-only or disabled, no native agy session id is
@@ -365,12 +392,17 @@ func (p *Policy) normalizeProtected() error {
 			return err
 		}
 	}
-	if !p.Mode.DisableClientMode {
-		return fmt.Errorf("%s must be true under profile %s: the mode parameter is untrusted input that reaches agy's --mode flag verbatim", "AGY_MCP_DISABLE_MODE", ProfilePi)
-	}
-	if !p.DisableJSONSchema {
+	if !p.WritableParametersAllowed() {
+		if !p.Mode.DisableClientMode {
+			return fmt.Errorf("%s must be true under profile %s for a snapshot or read-only workspace", "AGY_MCP_DISABLE_MODE", ProfilePi)
+		}
 		p.DisableJSONSchema = true
+		return nil
 	}
+	if !p.Mode.DisableClientMode && len(p.Mode.AllowedModes) == 0 {
+		return fmt.Errorf("%s=false under profile %s requires a non-empty AGY_MCP_ALLOWED_MODES whitelist", "AGY_MCP_DISABLE_MODE", ProfilePi)
+	}
+	p.DisableJSONSchema = !p.InlineJSONSchemaOnly
 	return nil
 }
 
@@ -714,15 +746,14 @@ func (p Policy) CheckExtraDirs(cwd string, dirs []string) ([]string, error) {
 // is trimmed and the trimmed form is returned, so the caller's value and the
 // persisted request agree byte for byte.
 //
-// DisableJSONSchema (the protected profile) refuses every non-empty value
-// before the inline check ever runs, including a valid inline object: a
-// protected deployment does not need schemas, and the stricter reading keeps
-// the two modes from being confused for one another.
+// DisableJSONSchema remains the hard refusal branch. A protected instance
+// also refuses unless W1b explicitly opened inline-only schemas on a writable
+// workspace, so a hand-built or partially normalized policy fails closed.
 func (p Policy) CheckJSONSchema(raw string) (string, error) {
 	if raw == "" {
 		return raw, nil
 	}
-	if p.DisableJSONSchema {
+	if p.DisableJSONSchema || (p.Protected() && (!p.WritableParametersAllowed() || !p.InlineJSONSchemaOnly)) {
 		return "", fmt.Errorf("json_schema is not accepted by this server; describe the expected output shape in the prompt instead")
 	}
 	if !p.InlineJSONSchemaOnly {

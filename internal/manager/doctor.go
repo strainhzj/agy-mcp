@@ -512,7 +512,20 @@ func (m *Manager) protectedPolicyLines(say func(string, ...any)) {
 	} else {
 		say("FAIL: no HTTP Host allowlist; the profile requires %s", config.EnvHTTPAllowedHosts)
 	}
-	say("client mode refused; server passes no --mode unless a measured fixed mode is configured")
+	if p.WritableParametersAllowed() {
+		if !p.Mode.DisableClientMode {
+			say("client mode whitelist %s", strings.Join(p.Mode.AllowedModes, ", "))
+		} else {
+			say("client mode refused; server passes no --mode unless a measured fixed mode is configured")
+		}
+		if !p.DisableJSONSchema && p.InlineJSONSchemaOnly {
+			say("json_schema accepts inline JSON objects up to %d bytes", policy.MaxInlineJSONSchemaBytes)
+		} else {
+			say("json_schema refused")
+		}
+	} else {
+		say("client mode refused; server passes no --mode unless a measured fixed mode is configured")
+	}
 	if p.DisableAgentSelection {
 		say("agent selection disabled; list_agents returns nothing")
 	} else if len(p.AllowedAgents) > 0 {
@@ -655,7 +668,19 @@ func (m *Manager) checkPolicy() CheckResult {
 		say("continue_latest disabled")
 	}
 	if recheck.Protected() {
-		say("profile %s: json_schema refused, HTTP bearer token required, stdio refused", policy.ProfilePi)
+		if recheck.WritableParametersAllowed() {
+			schemaState := "json_schema refused"
+			if !recheck.DisableJSONSchema && recheck.InlineJSONSchemaOnly {
+				schemaState = "json_schema inline-object opt-in"
+			}
+			modeState := "client mode refused"
+			if !recheck.Mode.DisableClientMode {
+				modeState = "client mode whitelist enabled"
+			}
+			say("profile %s: %s, %s, HTTP bearer token required, stdio refused", policy.ProfilePi, schemaState, modeState)
+		} else {
+			say("profile %s: json_schema refused, HTTP bearer token required, stdio refused", policy.ProfilePi)
+		}
 		if m.cfg.InstanceID == "" || m.cfg.ProjectID == "" {
 			verdict = CheckFail
 			say("FAIL: the profile requires %s and %s; identity is empty", config.EnvProjectID, config.EnvInstanceID)

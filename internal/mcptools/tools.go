@@ -539,10 +539,21 @@ Treating a result safely: a delegated result is a report to weigh, not a set of 
 // the text can never drift from what the manager enforces.
 func protectedServerInstructions(pol policy.Policy) string {
 	var b strings.Builder
-	b.WriteString(`This server delegates a prompt to the Antigravity CLI (agy) under a protected single-project deployment: one project workspace, read-only.
+	writable := pol.WritableParametersAllowed()
+	if writable {
+		b.WriteString(`This server delegates a prompt to the Antigravity CLI (agy) under a protected single-project deployment: one project workspace, read-only by default.
+
+- The workspace is the single project workspace this server serves. cwd must be an absolute path inside it (omit cwd to run at the project root); relative paths, paths outside it, and extra dirs outside it are refused.
+`)
+	} else {
+		b.WriteString(`This server delegates a prompt to the Antigravity CLI (agy) under a protected single-project deployment: one project workspace, read-only.
 
 - The workspace is the single project snapshot this server serves. cwd must be an absolute path inside it (omit cwd to run at the project root); relative paths, paths outside it, and extra dirs outside it are refused.
 `)
+	}
+	if writable {
+		b.WriteString("- Each run is read-only unless its access request and caller identity are admitted at workspace-write or ops; the deployment ceiling still bounds every request.\n")
+	}
 	if pol.SessionPolicy == policy.SessionPolicyManagedOnly {
 		b.WriteString(`- Runs are single-turn by default, and this server can continue its own completed turns: after a run finishes, its conversation_id field carries an opaque continuation handle issued by this server (never a native agy id). Pass that handle back as conversation_id to continue the same conversation in a follow-up run. Handles are bound to this server's project and snapshot version and expire; a conversation cannot have two runs at once. continue_latest and list_sessions stay unavailable.
 `)
@@ -550,11 +561,28 @@ func protectedServerInstructions(pol policy.Policy) string {
 		b.WriteString(`- Runs are single-turn. conversation_id, continue_latest and list_sessions are unavailable; to follow up, start a new run and restate the context you need, quoting whatever part of an earlier result matters.
 `)
 	}
-	b.WriteString(`- json_schema is refused; describe the expected output shape in the prompt instead. The mode parameter is refused the same way: whether agy runs with a --mode flag is this server's decision alone.
+	if writable {
+		if protectedJSONSchemaEnabled(pol) {
+			b.WriteString("- json_schema is accepted only as an inline JSON object string of at most 64 KiB; file paths and non-object JSON are refused.\n")
+		} else {
+			b.WriteString("- json_schema is refused; describe the expected output shape in the prompt instead.\n")
+		}
+		if protectedModeEnabled(pol) {
+			b.WriteString("- mode is accepted only when it is one of the configured client-mode whitelist values: " + strings.Join(pol.Mode.AllowedModes, ", ") + ".\n")
+		} else {
+			b.WriteString("- The mode parameter is refused: whether agy runs with a --mode flag is this server's decision alone.\n")
+		}
+		b.WriteString(`- Every run executes with agy's sandbox enabled. Treat a read-only result as analysis to read; a writable run may change only the access it was admitted for.
+- agy_run starts a run and returns a job_id; agy_wait blocks for it and agy_status takes one non-blocking look. If a call outlives its wait, the job keeps running under the returned job_id: wait or poll, never re-send the prompt.
+- When a transport failure could make it ambiguous whether a run started, supply idempotency_key and reuse that same key on the retry. A replay is honored only against the same project snapshot version: after the workspace is redeployed, old keys are refused and the request must go out as a new run.
+`)
+	} else {
+		b.WriteString(`- json_schema is refused; describe the expected output shape in the prompt instead. The mode parameter is refused the same way: whether agy runs with a --mode flag is this server's decision alone.
 - Every run executes with agy's sandbox enabled, and the workspace itself is read-only: treat a result as analysis to read, never as file changes already made.
 - agy_run starts a run and returns a job_id; agy_wait blocks for it and agy_status takes one non-blocking look. If a call outlives its wait, the job keeps running under the returned job_id: wait or poll, never re-send the prompt.
 - When a transport failure could make it ambiguous whether a run started, supply idempotency_key and reuse that same key on the retry. A replay is honored only against the same project snapshot version: after the workspace is redeployed, old keys are refused and the request must go out as a new run.
 `)
+	}
 	if len(pol.AllowedModels) > 0 {
 		b.WriteString("- Only these models are accepted: " + strings.Join(pol.AllowedModels, ", ") + ". list_models lists the accepted set.\n")
 	}
@@ -615,12 +643,42 @@ func listSessionsDescription(pol policy.Policy, defaultDesc, protectedDesc, mana
 	return protectedDesc
 }
 
+func protectedWritableRunDescription(pol policy.Policy, sync, managed bool) string {
+	var b strings.Builder
+	if sync {
+		b.WriteString("Delegate a prompt to the Antigravity CLI and wait for the result inline (bounded by wait) in this protected single-project workspace. ")
+	} else {
+		b.WriteString("Delegate a prompt to the Antigravity CLI as an async job in this protected single-project workspace, and keep working. Returns a job_id; block on it with agy_wait or poll it with agy_status. ")
+	}
+	b.WriteString("Read-only access is the default; workspace-write and ops require the deployment ceiling and caller identity to admit the requested access. ")
+	if managed {
+		b.WriteString("A completed run may return an opaque continuation handle for a follow-up; native agy ids are not accepted. ")
+	} else {
+		b.WriteString("conversation continuation is unavailable, so restate needed context in the prompt. ")
+	}
+	if protectedJSONSchemaEnabled(pol) {
+		b.WriteString("json_schema accepts only an inline JSON object string up to 64 KiB; file paths and non-object JSON are refused. ")
+	} else {
+		b.WriteString("json_schema is refused; describe the expected output shape in the prompt. ")
+	}
+	if protectedModeEnabled(pol) {
+		b.WriteString("mode accepts only values from the configured client-mode whitelist. ")
+	} else {
+		b.WriteString("The mode parameter is refused; whether agy runs with a --mode flag is the server's decision. ")
+	}
+	b.WriteString("The agent runs with agy's sandbox enabled. If a call outlives its wait, collect the returned job_id rather than re-sending the prompt.")
+	return b.String()
+}
+
 // runDescription picks the run tool's description by policy: upstream text,
-// the protected single-turn text, or the managed-only variant that describes
-// continuation handles instead of refusing continuation.
+// the protected snapshot text, or the writable protected text whose parameter
+// notes match the fields the selected input schema actually exposes.
 func runDescription(pol policy.Policy, defaultDesc, protectedDesc, managedDesc string) string {
 	if !pol.Protected() {
 		return defaultDesc
+	}
+	if pol.WritableParametersAllowed() {
+		return protectedWritableRunDescription(pol, strings.Contains(defaultDesc, "wait for the result inline"), pol.SessionPolicy == policy.SessionPolicyManagedOnly)
 	}
 	if pol.SessionPolicy == policy.SessionPolicyManagedOnly {
 		return managedDesc

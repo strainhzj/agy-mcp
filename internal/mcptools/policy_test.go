@@ -53,6 +53,18 @@ func protectedManagerPolicy(t *testing.T, root string) policy.Policy {
 	return protectedManager(t, root).Policy()
 }
 
+func writableProtectedPolicy(t *testing.T, root string) policy.Policy {
+	t.Helper()
+	pol := protectedManagerPolicy(t, root)
+	pol.WorkspaceKind = policy.WorkspaceKindCopy
+	pol.AccessCeiling = policy.AccessWorkspaceWrite
+	pol.InlineJSONSchemaOnly = true
+	pol.DisableJSONSchema = false
+	pol.Mode.DisableClientMode = false
+	pol.Mode.AllowedModes = []string{"accept-edits", "review"}
+	return pol
+}
+
 // canonicalTempDir is an existing directory with its symlink-resolved path,
 // matching what the policy stores.
 func canonicalTempDir(t *testing.T) string {
@@ -117,6 +129,22 @@ func TestProtectedServerDescribesItself(t *testing.T) {
 	}
 	if strings.Contains(descs[toolAgyRun], "permission checks disabled") {
 		t.Error("protected agy_run description still carries the unrestricted permission-checks text")
+	}
+}
+
+func TestW1bProtectedServerDescriptionsMatchOpenedParameters(t *testing.T) {
+	root := canonicalTempDir(t)
+	pol := writableProtectedPolicy(t, root)
+	m := manager.New(config.Config{StateDir: t.TempDir(), Policy: pol})
+	cs := connect(t, m, nil)
+	instr := cs.InitializeResult().Instructions
+	if strings.Contains(instr, "json_schema is refused") || strings.Contains(instr, "The mode parameter is refused") {
+		t.Fatalf("writable instructions still claim opened parameters are refused:\n%s", instr)
+	}
+	for _, want := range []string{"inline JSON object", "client-mode whitelist", "workspace-write"} {
+		if !strings.Contains(instr, want) {
+			t.Errorf("writable instructions lack %q:\n%s", want, instr)
+		}
 	}
 }
 

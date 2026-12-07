@@ -163,6 +163,92 @@ func TestValidateAndNormalizeProtectedGates(t *testing.T) {
 	})
 }
 
+// TestWritableParametersAllowedAndNormalization pins the W1b capability gate:
+// only a protected copy/live workspace with a write-capable ceiling may open
+// either optional field, and the two controls remain independent.
+func TestWritableParametersAllowedAndNormalization(t *testing.T) {
+	root := dir(t)
+	base := protectedPolicy(t, root)
+	base.WorkspaceKind = WorkspaceKindCopy
+	base.AccessCeiling = AccessWorkspaceWrite
+	if !base.WritableParametersAllowed() {
+		t.Fatal("copy/workspace-write policy did not pass the W1b capability gate")
+	}
+	ops := base
+	ops.AccessCeiling = AccessOps
+	if !ops.WritableParametersAllowed() {
+		t.Fatal("copy/ops policy did not pass the W1b capability gate")
+	}
+	unknown := base
+	unknown.WorkspaceKind = "unknown"
+	if unknown.WritableParametersAllowed() {
+		t.Fatal("unknown workspace kind passed the W1b capability gate")
+	}
+
+	t.Run("inline schema only", func(t *testing.T) {
+		p := base
+		p.InlineJSONSchemaOnly = true
+		if err := p.ValidateAndNormalize(); err != nil {
+			t.Fatalf("inline-only writable policy refused: %v", err)
+		}
+		if p.DisableJSONSchema {
+			t.Fatal("inline-only writable policy kept DisableJSONSchema set")
+		}
+		if _, err := p.CheckJSONSchema(`{"type":"object"}`); err != nil {
+			t.Fatalf("valid inline object refused: %v", err)
+		}
+		for _, raw := range []string{"/etc/hosts", `[]`, `"string"`} {
+			if _, err := p.CheckJSONSchema(raw); err == nil {
+				t.Fatalf("schema %q accepted, want fail-closed inline-object validation", raw)
+			}
+		}
+	})
+
+	t.Run("client mode only", func(t *testing.T) {
+		p := base
+		p.Mode.DisableClientMode = false
+		p.Mode.AllowedModes = []string{"accept-edits"}
+		if err := p.ValidateAndNormalize(); err != nil {
+			t.Fatalf("mode-only writable policy refused: %v", err)
+		}
+		if err := p.Mode.CheckClientMode("accept-edits"); err != nil {
+			t.Fatalf("whitelisted mode refused: %v", err)
+		}
+		if err := p.Mode.CheckClientMode("plan"); err == nil {
+			t.Fatal("mode outside the whitelist accepted")
+		}
+		if !p.DisableJSONSchema {
+			t.Fatal("mode-only policy opened json_schema")
+		}
+	})
+
+	t.Run("both controls", func(t *testing.T) {
+		p := base
+		p.InlineJSONSchemaOnly = true
+		p.Mode.DisableClientMode = false
+		p.Mode.AllowedModes = []string{"accept-edits"}
+		if err := p.ValidateAndNormalize(); err != nil {
+			t.Fatalf("combined writable policy refused: %v", err)
+		}
+		if p.DisableJSONSchema || p.Mode.DisableClientMode {
+			t.Fatalf("combined policy remained restrictive: %+v", p)
+		}
+	})
+
+	t.Run("read-only cannot be relaxed", func(t *testing.T) {
+		p := protectedPolicy(t, root)
+		p.InlineJSONSchemaOnly = true
+		if _, err := p.CheckJSONSchema(`{"type":"object"}`); err == nil {
+			t.Fatal("read-only policy accepted inline schema")
+		}
+		p.Mode.DisableClientMode = false
+		p.Mode.AllowedModes = []string{"accept-edits"}
+		if err := p.ValidateAndNormalize(); err == nil {
+			t.Fatal("read-only policy accepted client mode opt-out")
+		}
+	})
+}
+
 // TestHostAllowed pins the Host-header matching: exact on host and port, an
 // entry without a port matching that host on any port, case-insensitive on
 // the host, and an empty allowlist accepting anything (upstream behavior).

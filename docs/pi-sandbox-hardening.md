@@ -19,7 +19,7 @@
 - **不可信输入**:
   - 来自沙箱内 `piagent` 的所有 MCP 工具参数 (`prompt`, `cwd`, `dirs`, `json_schema`, `conversation_id`, `continue_latest`, `mode`, `sandbox`, `agent`, `model`, `timeout`, `dir`, `job_id`)。
   - **共享工作区内的文件内容**: `piagent` 对工作区拥有写权限, 被提示词注入后可在工作区内写入 `.agents/hooks.json`、`AGENTS.md` 或恶意符号链接。
-  - **`mode` 的处理声明**: `mode` 归类为不可信输入。`pi` profile 在工具 Schema 中移除 `mode` 字段, 并在参数校验层拒绝任何携带 `mode` 键的请求 (含空串、`null` 与非字符串), 不依赖 `agy` 自身对模式参数的约束; 是否向 CLI 传递 `--mode` 仅由服务端策略决定 (见 §4.1 `ModePolicy` 与 §4.4)。
+  - **`mode` 的处理声明**: `mode` 归类为不可信输入。snapshot/read-only `pi` instances 在工具 Schema 中移除 `mode` 字段并拒绝任何携带 `mode` 键的请求; W1b writable instances 仅在非空 `AGY_MCP_ALLOWED_MODES` whitelist 下暴露该字段并逐层校验值 (空串、`null` 与非字符串仍拒绝); 是否向 CLI 传递固定 `--mode` 仍仅由服务端策略决定 (见 §4.1 `ModePolicy` 与 §4.4)。
 - **可信配置**: 宿主机进程启动参数与环境变量 (`AGY_MCP_*`)。
 - **纵深防御原则 (已由 Phase 0 实测确认)**:
   - **MCP 层 (`agy-mcp`)**: 负责 HTTP 强鉴权、参数/路径边界 (含符号链接防逃逸)、`json_schema` 禁读文件、模型/代理/超时/并发上限、会话与作业隔离、子进程环境变量脱敏。
@@ -142,7 +142,7 @@ type Policy struct {
     SnapshotFingerprint     string        // 来自清单; 配置 AGY_MCP_SNAPSHOT_FINGERPRINT 时须与之完全一致
     SnapshotRoot            string        // pi profile: 来自清单 snapshot_root, 经 EvalSymlinks + Abs 规范化保存 (宿主机侧校验目标)
     WorkerMount             string        // pi profile 固定 "/workspace": worker 内中性只读挂载点 (清单 worker_mount)
-    DisableJSONSchema       bool          // pi profile 强制 true: 拒绝一切客户端 json_schema (含有效内联对象)
+    DisableJSONSchema       bool          // snapshot/read-only 强制 true; W1b writable profile 可按 InlineJSONSchemaOnly 独立放行内联对象
     SessionTTL              time.Duration // managed-only 会话句柄有效期, 独立于 JobTTL (AGY_MCP_SESSION_TTL)
     StateBudget             int64         // 作业存储磁盘预算字节 (AGY_MCP_STATE_BUDGET)
     HTTPGuards              HTTPGuards    // 空闲会话超时/会话数/在途/速率守卫 (AGY_MCP_HTTP_*), 字段同 §4.2 表
@@ -151,9 +151,9 @@ type Policy struct {
 }
 
 type ModePolicy struct {
-    DisableClientMode bool     // pi profile 强制 true, 不可通过配置放宽
+    DisableClientMode bool     // snapshot/read-only 强制 true; W1b writable profile 可设 false
     FixedMode         string   // 空 = 不向 agy 传 --mode; 非空须命中 AllowedModes 且经 §3 T1 实测
-    AllowedModes      []string // 服务端固定模式的静态白名单
+    AllowedModes      []string // 固定模式白名单; W1b 客户端 mode 还需显式 opt-in
 }
 ```
 
@@ -183,8 +183,8 @@ type ModePolicy struct {
    - 相对路径使用不提前 `Clean` 的 `joinAsWritten(cwd, d)` 拼接, 然后对拼接后的原始路径先执行 `filepath.EvalSymlinks`, 再 `filepath.Abs`、`os.Stat` 验证为目录并校验落入 `AllowedRoots`, 防止 `<cwd>/symlink-to-ssh` 及 `<cwd>/symlink-to-ssh/..` 逃逸。
    - 返回规范化路径切片写回 `req.Dirs`: 非 `pi` profile 为宿主机物理路径; `pi` profile 为映射往返后的 `/workspace/...` (与 `CheckDir` 一致, 不向 `meta.json` 与 worker `--add-dir` 暴露宿主机路径)。
 4. **`CheckJSONSchema(raw string)`**:
-   - `DisableJSONSchema=true` (`pi` profile 强制): 任何非空 `raw` 直接以同一策略错误拒绝, 不做内联校验。
-   - 非空且 `InlineJSONSchemaOnly=true` 时: `trimmed := strings.TrimSpace(raw)`, 检查 `len(trimmed) <= MaxInlineJSONSchemaBytes`, 且必须以 `{` 开头、以 `}` 结尾且 `json.Valid([]byte(trimmed))` 为 `true`, 否则以明确错误拒绝; 校验通过后返回 `trimmed` 并写回 `req.JSONSchema`。
+   - snapshot/read-only protected policy (`DisableJSONSchema=true`) 以及未通过 W1b writable gate 的 protected policy: 任何非空 `raw` 直接以同一策略错误拒绝, 不做内联校验。
+   - writable protected policy 只有在 `InlineJSONSchemaOnly=true` 时才放行 `json_schema`; `trimmed := strings.TrimSpace(raw)`, 检查 `len(trimmed) <= MaxInlineJSONSchemaBytes`, 且必须以 `{` 开头、以 `}` 结尾且 `json.Valid([]byte(trimmed))` 为 `true`, 否则以明确错误拒绝; 校验通过后返回 `trimmed` 并写回 `req.JSONSchema`。
 5. **`CheckRunOptions(model, agent string, timeout time.Duration)`**:
    - `AllowedModels` 非空时: 若 `model == ""` (未指定且无 `DefaultModel`) 或不在白名单中, 拒绝; 否则放行。
    - `DisableAgentSelection` 为 `true` 时: 拒绝任何非空 `agent`; 否则若 `AllowedAgents` 非空且 `agent != ""` 且不在白名单中, 拒绝。
@@ -207,7 +207,7 @@ type ModePolicy struct {
 | `AGY_MCP_DEFAULT_CWD` | (空) | 固定为 `/workspace` (worker 视图中性路径, 校验时映射到清单 `snapshot_root`, 见 §4.1) | 调用方省略 `cwd` 时的默认目录 (必须位于 `ALLOWED_ROOTS` 内) |
 | `AGY_MCP_FORCE_SANDBOX` | `false` | `true` | 强制注入 `--sandbox`, 仅作纵深防御 |
 | `AGY_MCP_DISABLE_SKIP_PERMISSIONS` | `false` | `false` | 不向 `agy` 传递 `--dangerously-skip-permissions`；此开关不保证只读 |
-| `AGY_MCP_INLINE_JSON_SCHEMA_ONLY` | `false` | 不适用, profile 拒绝 `json_schema` | 其他部署可选择内联对象语法限制；受保护实例若要开放, 需另行验证 |
+| `AGY_MCP_INLINE_JSON_SCHEMA_ONLY` | `false` | snapshot/read-only 不适用并拒绝 `json_schema`; W1b writable (非 snapshot 且 ceiling 为 workspace-write/ops) 可设 `true` | 只放行不超过 64 KiB 的内联 JSON 对象；文件路径与非对象 JSON 拒绝 |
 | `AGY_MCP_SESSION_POLICY` | `allow` | `disabled` 或 `managed-only` | `managed-only` 仅接受本实例签发的续接句柄 (机制为 §4.4 设计目标, 逐项目启用按 §5.E 门禁); profile 不接受 `allow` |
 | `AGY_MCP_SESSION_TTL` | 不适用 (仅 managed-only 可设) | managed-only 未设时默认 `168h` | 句柄有效期, 独立于 `JobTTL`; 过期、换实例、换快照后明确拒绝; 非 managed-only 下设置直接报错 |
 | `AGY_MCP_HTTP_SESSION_TIMEOUT` | 不设置 (空闲会话永不关闭) | 未设时默认 `15m` | HTTP 空闲会话超时; 显式 `<=0` 拒绝启动 |
@@ -228,8 +228,9 @@ type ModePolicy struct {
 | `AGY_MCP_PROJECT_ID` | (空) | `pi` 可选 | 项目身份断言值, 仅用于与清单 `project_id` 交叉核验, 不一致拒绝启动; 不可替代清单 |
 | `AGY_MCP_SNAPSHOT_FINGERPRINT` | (空) | `pi` 可选 | 快照指纹断言值, 与清单 `snapshot_fingerprint` 交叉核验, 不一致拒绝启动 |
 | `AGY_MCP_SYNC_WAIT_CAP` | 上游默认 `90s` (非法值静默回落 `90s`) | `pi` 必填 (示例 `50s`), 非法值启动报错, 不静默回落 | 同步等待封顶; 仅 default profile 保留上游静默回落行为, `doctor` 回显生效值 (见 §4.4.6 与 §5.C) |
-| `AGY_MCP_DISABLE_MODE` | `false` | `pi` 强制 `true` (设 `false` 拒绝启动) | 在工具 Schema 移除 `mode` 并拒绝任何携带 `mode` 的请求 (见 §4.1 `ModePolicy` 与 §4.4) |
-| `AGY_MCP_FIXED_MODE` | (空, 不传 `--mode`) | `pi` 默认空 (可选) | 服务端固定模式; 非空值必须命中经 §3 T1 实测确认的静态白名单, 否则拒绝启动 |
+| `AGY_MCP_DISABLE_MODE` | `false` | snapshot/read-only 强制 `true`; W1b writable 可设 `false` 且必须同时提供非空 `AGY_MCP_ALLOWED_MODES` | 在工具 Schema 移除 `mode` 并拒绝任何携带 `mode` 的请求; 放行时仅接受 whitelist 值 (见 §4.1 `ModePolicy` 与 §4.4) |
+| `AGY_MCP_ALLOWED_MODES` | (空) | 仅 W1b writable client-mode opt-in 使用; `AGY_MCP_DISABLE_MODE=false` 时必填且非空, snapshot/read-only 忽略 | 客户端 `mode` 的独立 whitelist; 不改变固定 `--mode` 的实测白名单 |
+| `AGY_MCP_FIXED_MODE` | (空, 不传 `--mode`) | `pi` 默认空 (可选) | 服务端固定模式; 非空值必须命中经 §3 T1 实测确认的静态白名单, 默认白名单为空; writable W1b 部署可通过 `AGY_MCP_ALLOWED_MODES` 提供已实测值 |
 | `AGY_MCP_HTTP_ALLOWED_HOSTS` | 不设置 (沿用上游 localhost Host 检查) | `pi` 必填, 须包含已发布端点地址 (桥接 Host) 与本机监听地址 | 允许的 HTTP Host 头白名单, 防 DNS rebinding 与跨端点滥用; 未命中返回 `403` |
 
 > 关键修复: 当 `AGY_MCP_MAX_TIMEOUT` 小于默认 `DefaultTimeout` (`30m`) 时, `config.Resolve()` 自动将 `c.DefaultTimeout = c.Policy.MaxTimeout`, 防止省略 `timeout` 的正常请求因回落到 `30m` 而被 `MaxTimeout=20m` 误拒。
@@ -249,11 +250,11 @@ type ModePolicy struct {
 
 1. **`StartJob` / `normalizeRequest` (`internal/manager/manager.go:508-671`)**:
    - **路径校验**: 在 `normalizeRequest` 中, 若 `m.cfg.Policy.Restricted()`, 优先走 `Policy.CheckDir(req.Cwd)` 与 `Policy.CheckExtraDirs(req.Cwd, req.Dirs)`, 并将规范化后的 `cwd` / `dirs` 写回 `req`, 确保 `meta.json`、`requestKey` 与传给 `agy` 的 `--add-dir` 完全一致。
-   - **Schema 校验**: `pi` profile 拒绝所有非空 `req.JSONSchema`。其他部署启用 `InlineJSONSchemaOnly` 时, 调用 `Policy.CheckJSONSchema` 并写回校验后的值。
+   - **Schema 校验**: snapshot/read-only `pi` instances 拒绝所有非空 `req.JSONSchema`; W1b writable instance 仅在 `InlineJSONSchemaOnly` opt-in 时调用 `Policy.CheckJSONSchema` 并写回校验后的值。
    - **执行选项校验与强制覆盖**:
      - 若 `Policy.ForceSandbox`, 强制置 `req.Sandbox = true`。
      - 在 `DefaultModel` 回落与 `modelID()` 归一之后校验 `req.Model`; 校验 `req.Agent`; 在 `DefaultTimeout` 回落之后校验 `req.Timeout <= Policy.MaxTimeout`。
-     - `Policy.Mode.DisableClientMode` (`pi` profile 强制 `true`) 时, 拒绝任何携带 `mode` 键的请求 (含 `null`、空串与非字符串), 且对外工具 Schema 不暴露 `mode` 属性; `mode` 键存在性检测 (缺省 / `null` / 空串 / 非字符串) 在 `internal/mcptools` 的原始 JSON 参数解包边界完成 (Go 强类型反序列化无法区分三者), 结果随请求传入 manager 执行拒绝; 服务端仅在 `Policy.Mode.FixedMode` 非空且命中经 §3 T1 实测的白名单时, 以独立参数 `["--mode", <FixedMode>]` 组装 CLI 参数, 永不透传客户端 `mode` 值。default profile 不做上述校验, 保持上游行为。
+     - snapshot/read-only `Policy.Mode.DisableClientMode=true` 时, 拒绝任何携带 `mode` 键 (含 `null`、空串与非字符串), 且对外工具 Schema 不暴露 `mode`; W1b writable 仅在 `false` + 非空 `AllowedModes` 时暴露该字段, 原始 JSON 边界与 manager 均校验 whitelist。`json_schema` 同样按 inline/schema 两个独立 opt-in 选择 typed input。服务端固定 `--mode` 仍仅来自 `Policy.Mode.FixedMode` 的实测白名单, 永不透传客户端值。default profile 不做上述 protected 校验, 保持上游行为。
    - **会话续接策略**:
      - `Policy.DisableContinueLatest` 或 `SessionPolicy` 为 `managed-only` / `disabled` 时, 拒绝 `req.ContinueLatest == true`。
      - `SessionPolicy == disabled`: 拒绝非空 `req.ConversationID`, 不向 Pi 返回可复用会话字段。
@@ -285,8 +286,8 @@ type ModePolicy struct {
 
 ### 4.5 MCP 工具层最小改动 `internal/mcptools/`
 
-- 保持现有工具名、字段类型、Annotations 与 `failure_reason` 闭集。在 `pi` profile 下的工具描述、字段说明、`serverInstructions` 和 README 一致说明项目路由、只读工作区、禁用参数与句柄含义, 不仅追加一段与上游说明冲突的提示。默认模式继续使用上游描述。
-- pi profile 元数据措辞约束: `mcp.json` 的 `description`、工具与字段描述、`serverInstructions` 及 README 不得含 `coding tasks`、`edit files`、`modify workspace` 等写/执行导向文案, 统一采用只读委派表述 (如 "Read-only delegation for codebase analysis, research, and review against an isolated read-only snapshot")。`mode` 与 `json_schema` 在 `pi` profile 下从工具 Schema 移除; `conversation_id` 与 `continue_latest` 仅在 `SessionPolicy=disabled` (Phase 1/2) 下移除, `managed-only` (Phase 3) 启用时保留 `conversation_id` 字段并把描述限定为「仅接受控制面签发的项目内会话句柄」, `continue_latest` 始终移除。各禁用型参数的验收以「注入即拒、无落盘、不拉起 worker」为准 (见 §5.B.4)。
+- 保持现有工具名、字段类型、Annotations 与 `failure_reason` 闭集。在 `pi` profile 下的工具描述、字段说明、`serverInstructions` 和 README 一致说明项目路由、默认只读工作区、W1b 可选参数与句柄含义, 不仅追加一段与上游说明冲突的提示。默认模式继续使用上游描述。
+- pi profile 元数据措辞约束: `mcp.json` 的 `description`、工具与字段描述、`serverInstructions` 及 README 不得含 `coding tasks`、`edit files`、`modify workspace` 等写/执行导向文案, 统一采用受控委派表述。snapshot/read-only 实例的 `mode` 与 `json_schema` 从工具 Schema 移除; W1b writable 实例仅按两个独立 opt-in 暴露实际开启字段, 并明确 inline/whitelist 限制。`conversation_id` 与 `continue_latest` 仅在 `SessionPolicy=disabled` (Phase 1/2) 下移除, `managed-only` (Phase 3) 启用时保留 `conversation_id` 字段并把描述限定为「仅接受控制面签发的项目内会话句柄」, `continue_latest` 始终移除。各拒绝型参数的验收以「注入即拒、无落盘、不拉起 worker」为准 (见 §5.B.4)。
 
 ---
 
@@ -428,7 +429,8 @@ Phase 3 的句柄机制为目标设计 (`SessionPolicy=managed-only` + `AGY_MCP_
    - [x] `list_agents(cwd)` 传入越界目录、相对路径或符号链接逃逸目录: 拒绝; `DisableAgentSelection=true` 时返回空切片 (manager/policy_test.go TestNormalizeRequestRestrictedPaths; mcptools policy_test.go)
    - [x] `pi` profile 映射往返: 宿主机不存在 `/workspace` 目录时 `ValidateAndNormalize()` 正常启动, `/workspace/...` 校验通过且写回仍为 `/workspace/...`; `/workspace` 内指向白名单外的符号链接、`/workspace/<symlink>/..` 与 `/workspace-evil` 相邻前缀均被拒绝, `dirs` 的 `/workspace/...` 写回断言同 `cwd` (policy/protected_test.go TestWorkerMountMappingRoundTrip/TestWorkerMountBoundaryRefusals)
 3. **`json_schema` 文件读取阻断**:
-   - [x] `pi` profile 拒绝所有非空 `json_schema`, 包括有效内联对象 (manager/policy_test.go TestNormalizeRequestSchema)
+   - [x] snapshot/read-only `pi` profile 拒绝所有非空 `json_schema`, 包括有效内联对象 (manager/policy_test.go TestNormalizeRequestSchema)
+   - [x] W1b writable profile 的 inline opt-in 接受对象并写回 trimmed 值, 同时拒绝文件路径、非对象与超限值 (manager/policy_test.go TestNormalizeRequestSchema; mcptools/runfields_test.go TestW1bTypedProtectedConversionsKeepTheWhitelistAndInlineBoundary)
    - [x] 在不启用 `pi` profile 的内联限制模式下, 有效对象通过并写回 trimmed 值 (policy_test.go TestCheckJSONSchemaInlineOnly)
    - [x] 传入宿主机文件路径 (`/etc/hosts`, `~/.ssh/id_rsa`, `./schema.json`): 拒绝 (policy_test.go TestCheckJSONSchemaInlineOnly)
    - [x] 传入畸形 JSON、JSON 字符串 (`"/etc/hosts"`)、JSON 数组 (`[]`) 或超过 `64 KiB` 的超大 JSON: 拒绝 (policy_test.go TestCheckJSONSchemaInlineOnly)
@@ -437,8 +439,8 @@ Phase 3 的句柄机制为目标设计 (`SessionPolicy=managed-only` + `AGY_MCP_
    - [x] `DisableSkipPermissions=true` 时, 最终 `args` 不包含 `--dangerously-skip-permissions`, 且 `sameRequest` 兼容测试通过 (manager/policy_test.go TestNormalizeRequestRunOptions)
    - [x] `AllowedModels` / `AllowedAgents` / `DisableAgentSelection` / `MaxTimeout` 越界请求均在 `StartJob` 入口拒绝, 不创建 job 目录、不占用并发槽位 (manager/policy_test.go TestStartJobPolicyRefusalCreatesNothing/TestNormalizeRequestRunOptions)
    - [x] `ListModels` 按 `AllowedModels` 过滤返回结果 (policy_test.go TestFilterValues)
-   - [x] `mode` 闭环: `pi` profile 下 `tools/list` 的工具 Schema 不含 `mode`; 分别以 `mode: "agent"`、`mode: ""`、`mode: null`、`mode: "--yolo"` 注入均在校验层拒绝, 不创建 job 目录、不拉起 worker; `AGY_MCP_DISABLE_MODE=false` 与白名单外 `AGY_MCP_FIXED_MODE` 均拒绝启动; 默认配置下合法请求落盘 `meta.json` 的 `args` 不含 `--mode`; default profile 不新增 `mode` 校验, 保持上游行为 (§1 目标 3) (mcptools/tools_test.go TestToStartRequestValidatesMode; manager/policy_test.go TestStartJobPolicyRefusalCreatesNothing)
-   - [x] `pi` profile 只读元数据一致性: `mcp.json` description、工具与字段描述、`serverInstructions`、README 不含 `coding tasks` 等写/执行类措辞, 工具描述、`serverInstructions` 与 README 写明禁用参数一律拒绝 (mcptools/policy_test.go TestProtectedServerDescribesItself/TestProtectedServerRefusesSessionsAndSchema)
+   - [x] `mode` 闭环: snapshot/read-only `pi` profile 下 `tools/list` 的工具 Schema 不含 `mode`; W1b writable 仅按非空 `AGY_MCP_ALLOWED_MODES` 暴露并拒绝空值、`null`、非字符串及 whitelist 外值; `AGY_MCP_DISABLE_MODE=false` 无 whitelist 拒绝启动; 默认配置下合法请求落盘 `meta.json` 的 `args` 不含 `--mode`; default profile 不新增 `mode` 校验, 保持上游行为 (§1 目标 3) (mcptools/runfields_test.go TestW1bProtectedToolsListMatchesEnabledFields/TestW1bTypedProtectedConversionsKeepTheWhitelistAndInlineBoundary; manager/policy_test.go TestNormalizeRequestSchema)
+   - [x] `pi` profile 元数据一致性: `mcp.json` description、工具与字段描述、`serverInstructions`、README 不含 `coding tasks` 等不受控写/执行类措辞; snapshot/read-only 文案明确拒绝参数, W1b writable 文案只描述实际开启的 inline schema 与 mode whitelist (mcptools/policy_test.go TestProtectedServerDescribesItself/TestW1bProtectedServerDescriptionsMatchOpenedParameters/TestProtectedToolsListMatchesEnabledFields)
 5. **会话与作业隔离**:
    - [x] `SessionPolicy=disabled` 时拒绝 `list_sessions`、`continue_latest` 和非空 `conversation_id`, 不回传原生会话 ID (manager/policy_test.go TestNormalizeRequestSessionPolicy/TestListSessionsDisabled/TestStatusBlankConversationUnderSessionPolicy; 现网 E7 回滚负控)
    - [x] `SessionPolicy=managed-only` 时: 首轮完成的作业输出句柄 (非原生 ID) 且重复读取句柄稳定; 运行中/失败的作业不产出句柄; 句柄输入解析回原生 ID; 原生 ID、未知句柄、畸形值、其他项目/实例/快照的句柄、过期句柄全部以同一策略错误拒绝; 同实例同快照重启后句柄仍可解析 (适用前提: T6 选定路径 A/B, 选定路径 C 时重启后拒绝原生续接), 换快照后拒绝; 过期句柄被 GC 清理, 未过期句柄与其他部署的句柄保留; `list_sessions` 与 `continue_latest` 始终拒绝 (manager/sessionhandle_test.go 与 sessionstate_test.go 全族; 现网 E1/E2/E3/E8 实测)

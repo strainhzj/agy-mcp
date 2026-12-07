@@ -46,6 +46,9 @@ const (
 	EnvDisableAgentSelection = "AGY_MCP_DISABLE_AGENT_SELECTION"
 	// EnvAllowedAgents is a comma-separated agent-name whitelist.
 	EnvAllowedAgents = "AGY_MCP_ALLOWED_AGENTS"
+	// EnvAllowedModes is a comma-separated client-mode whitelist used when a
+	// writable protected instance opens the mode parameter.
+	EnvAllowedModes = "AGY_MCP_ALLOWED_MODES"
 	// EnvAllowedModels is a comma-separated model-id whitelist.
 	EnvAllowedModels = "AGY_MCP_ALLOWED_MODELS"
 	// EnvMaxTimeout caps a caller-supplied per-job timeout.
@@ -114,7 +117,8 @@ const (
 	// Required under the pi profile.
 	EnvHTTPAllowedHosts = "AGY_MCP_HTTP_ALLOWED_HOSTS"
 	// EnvDisableMode removes the mode parameter from the tool schema and
-	// refuses any request carrying it. Forced true under the pi profile.
+	// refuses any request carrying it. Snapshot/read-only pi instances force it
+	// true; W1b writable instances may set it false with EnvAllowedModes.
 	EnvDisableMode = "AGY_MCP_DISABLE_MODE"
 	// EnvFixedMode is the value the server passes as agy's --mode. Empty (the
 	// default) passes no --mode at all; a non-empty value must be on the
@@ -204,13 +208,12 @@ const (
 // MeasuredFixedModes is the whitelist of agy --mode values this build will
 // pass on the server's own authority.
 //
-// It is empty on purpose. A fixed mode is a server-side decision about what
-// agy is allowed to do, and the plan's T1 boundary note requires the value's
-// effect on tool permissions and write gating to be measured before it enters
-// a whitelist. Until that measurement exists, AGY_MCP_FIXED_MODE cannot be set
-// to anything: the empty list makes every non-empty value a startup error
-// rather than a silent pass-through. Populating it is a measured, documented
-// act, not a configuration change.
+// It is empty on purpose in this build. A fixed mode is a server-side
+// decision about what agy is allowed to do, and the plan's T1 boundary note
+// requires the value's effect on tool permissions and write gating to be
+// measured before it enters a whitelist. A writable W1b deployment may supply
+// EnvAllowedModes for its separately admitted client-mode values; those values
+// must still be measured before they are used as a fixed mode.
 var MeasuredFixedModes []string
 
 // HTTPGuard carries the resolved HTTP transport limits. The zero value means
@@ -428,6 +431,10 @@ func resolvePolicy(c *Config) error {
 	if raw := os.Getenv(EnvFixedMode); raw != "" {
 		p.Mode.FixedMode = raw
 	}
+	// Fixed modes keep the measured build-time whitelist everywhere. The
+	// caller-mode whitelist is applied later, after the manifest has identified
+	// a writable protected workspace, so the new variable cannot change v1 or
+	// read-only behavior.
 	p.Mode.AllowedModes = MeasuredFixedModes
 	if p.AllowedHosts, err = resolveAllowedHosts(); err != nil {
 		return err
@@ -946,10 +953,8 @@ func applyProfileRequirements(c *Config) error {
 	boolRules := []profileRule{
 		{EnvForceSandbox, true},
 		{EnvDisableSkipPermissions, false},
-		{EnvInlineJSONSchemaOnly, false}, // json_schema is refused wholesale; the knob does not apply
 		{EnvDisableContinueLatest, true},
 		{EnvRequireHTTPToken, true},
-		{EnvDisableMode, true},
 	}
 	for _, rule := range boolRules {
 		v, set, err := lookupBool(rule.name)
@@ -967,16 +972,55 @@ func applyProfileRequirements(c *Config) error {
 			p.ForceSandbox = v
 		case EnvDisableSkipPermissions:
 			p.DisableSkipPermissions = v
-		case EnvInlineJSONSchemaOnly:
-			p.InlineJSONSchemaOnly = v
 		case EnvDisableContinueLatest:
 			p.DisableContinueLatest = v
 		case EnvRequireHTTPToken:
 			p.RequireHTTPToken = v
-		case EnvDisableMode:
-			p.Mode.DisableClientMode = v
 		}
 	}
+
+	// W1b parameter relaxation is available only to a protected writable
+	// workspace. Snapshot and read-only instances keep the v1 refusal shape,
+	// even when an operator sets one of these opt-out variables.
+	writable := p.WritableParametersAllowed()
+	if writable {
+		if raw, set := os.LookupEnv(EnvAllowedModes); set {
+			if raw == "" {
+				return fmt.Errorf("%s is set but empty; want a comma-separated non-empty mode whitelist", EnvAllowedModes)
+			}
+			modes, err := splitList(EnvAllowedModes, raw)
+			if err != nil {
+				return err
+			}
+			p.Mode.AllowedModes = modes
+		}
+	}
+	inline, _, err := lookupBool(EnvInlineJSONSchemaOnly)
+	if err != nil {
+		return err
+	}
+	if inline && !writable {
+		return fmt.Errorf("%s=true conflicts with profile %s for a non-writable workspace", EnvInlineJSONSchemaOnly, policy.ProfilePi)
+	}
+	p.InlineJSONSchemaOnly = inline
+
+	modeDisabled, modeSet, err := lookupBool(EnvDisableMode)
+	if err != nil {
+		return err
+	}
+	if !modeSet {
+		modeDisabled = true
+	}
+	if !modeDisabled {
+		if !writable {
+			return fmt.Errorf("%s=false conflicts with profile %s for a non-writable workspace", EnvDisableMode, policy.ProfilePi)
+		}
+		if len(p.Mode.AllowedModes) == 0 {
+			return fmt.Errorf("%s=false under profile %s requires a non-empty %s whitelist", EnvDisableMode, policy.ProfilePi, EnvAllowedModes)
+		}
+	}
+	p.Mode.DisableClientMode = modeDisabled
+
 	if len(p.AllowedHosts) == 0 {
 		return fmt.Errorf("%s is required under profile %s: name the published endpoint and this instance's own listen address", EnvHTTPAllowedHosts, policy.ProfilePi)
 	}

@@ -77,18 +77,17 @@ func (m *Manager) checkSessionPolicy(req *StartRequest) error {
 // value back into the request so the args, the request key and the persisted
 // meta all carry the same normalized text.
 //
-// A protected profile refuses json_schema outright: a schema value is
-// caller-controlled text handed to agy, and MEASURED against agy 1.5.17, agy
-// treats an unparseable value as a file path and dies reading it, which turns
-// the parameter into an arbitrary host-file reader. The inline-only knob is
-// the middle ground for other deployments; protected instances get the
-// strictest reading because their deployment does not need schemas.
+// A protected snapshot or read-only instance refuses json_schema outright.
+// A writable protected instance may opt into the policy's inline-only check;
+// that check is still required because MEASURED against agy 1.5.17, agy treats
+// an unparseable value as a file path and dies reading it, which turns the
+// parameter into an arbitrary host-file reader.
 func (m *Manager) checkSchemaPolicy(req *StartRequest) error {
 	if req.JSONSchema == "" {
 		return nil
 	}
 	p := m.cfg.Policy
-	if p.Protected() {
+	if p.Protected() && (!p.WritableParametersAllowed() || p.DisableJSONSchema || !p.InlineJSONSchemaOnly) {
 		return fmt.Errorf("json_schema is not accepted by this server; describe the expected output shape in the prompt instead")
 	}
 	trimmed, err := p.CheckJSONSchema(req.JSONSchema)

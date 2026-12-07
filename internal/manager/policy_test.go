@@ -189,15 +189,15 @@ func TestNormalizeRequestForceSandbox(t *testing.T) {
 func TestNormalizeRequestSchema(t *testing.T) {
 	root, _ := policyRoot(t)
 	valid := `{"type":"object"}`
-	t.Run("protected refuses every schema", func(t *testing.T) {
+	t.Run("protected snapshot refuses every schema", func(t *testing.T) {
 		m := newManager(t, managerOpts{pol: restrictedPol(root)})
-		// A protected profile refuses json_schema wholesale, valid inline
-		// objects included: only the wholesale refusal closes the
+		// A protected snapshot/read-only profile refuses json_schema wholesale,
+		// valid inline objects included: only the wholesale refusal closes the
 		// file-path-reading hole MEASURED on agy 1.5.17, because agy treats a
 		// non-JSON value as a path.
 		for _, schema := range []string{valid, "/etc/hosts", "[]"} {
 			if _, err := m.normalizeRequest(StartRequest{Prompt: "p", JSONSchema: schema, Timeout: time.Minute}); err == nil {
-				t.Fatalf("schema %q accepted under the protected profile", schema)
+				t.Fatalf("schema %q accepted under the protected snapshot profile", schema)
 			}
 		}
 	})
@@ -212,6 +212,40 @@ func TestNormalizeRequestSchema(t *testing.T) {
 		}
 		if _, err := m.normalizeRequest(StartRequest{Prompt: "p", JSONSchema: "/etc/hosts", Timeout: time.Minute}); err == nil {
 			t.Fatal("path-like schema accepted under inline-only")
+		}
+	})
+	t.Run("writable protected inline-only", func(t *testing.T) {
+		pol := restrictedPol(root)
+		pol.WorkspaceKind = policy.WorkspaceKindCopy
+		pol.AccessCeiling = policy.AccessWorkspaceWrite
+		pol.InlineJSONSchemaOnly = true
+		pol.DisableJSONSchema = false
+		m := newManager(t, managerOpts{pol: pol})
+		req, err := m.normalizeRequest(StartRequest{Prompt: "p", JSONSchema: "  " + valid + "  ", Timeout: time.Minute})
+		if err != nil {
+			t.Fatalf("valid writable inline schema refused: %v", err)
+		}
+		if req.JSONSchema != valid {
+			t.Fatalf("schema %q not trimmed to %q", req.JSONSchema, valid)
+		}
+		for _, schema := range []string{"/etc/hosts", "[]", `"string"`} {
+			if _, err := m.normalizeRequest(StartRequest{Prompt: "p", JSONSchema: schema, Timeout: time.Minute}); err == nil {
+				t.Fatalf("writable protected schema %q accepted", schema)
+			}
+		}
+	})
+	t.Run("writable protected mode whitelist", func(t *testing.T) {
+		pol := restrictedPol(root)
+		pol.WorkspaceKind = policy.WorkspaceKindCopy
+		pol.AccessCeiling = policy.AccessWorkspaceWrite
+		pol.Mode.DisableClientMode = false
+		pol.Mode.AllowedModes = []string{"accept-edits", "review"}
+		m := newManager(t, managerOpts{pol: pol})
+		if _, err := m.normalizeRequest(StartRequest{Prompt: "p", Mode: "review", Timeout: time.Minute}); err != nil {
+			t.Fatalf("whitelisted mode refused: %v", err)
+		}
+		if _, err := m.normalizeRequest(StartRequest{Prompt: "p", Mode: "plan", Timeout: time.Minute}); err == nil {
+			t.Fatal("mode outside the whitelist accepted")
 		}
 	})
 	t.Run("unrestricted passthrough", func(t *testing.T) {

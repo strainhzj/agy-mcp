@@ -159,7 +159,7 @@ type StartRequest struct {
 	Prompt           string
 	Model            string   // optional; falls back to cfg.DefaultModel, then reduced by modelID
 	Effort           string   // optional; --effort <low|medium|high|xhigh>, reasoning effort for the session
-	Mode             string   // optional; --mode <accept-edits>, agy's agent execution mode (mcptools refuses plan, issue #219)
+	Mode             string   // optional; client-requested agy execution mode, validated by the resolved policy
 	Agent            string   // optional; --agent <name>, selects a specific agy agent
 	Sandbox          bool     // optional; --sandbox, runs agy with terminal restrictions
 	Dirs             []string // repeated --add-dir
@@ -734,13 +734,19 @@ func (m *Manager) normalizeRequest(req StartRequest) (StartRequest, error) {
 	if err := m.checkSchemaPolicy(&req); err != nil {
 		return StartRequest{}, err
 	}
-	// The --mode flag is a server decision, never a caller's. A policy that
-	// disables the client mode refuses any value here (the tool layer already
-	// refused the key's mere presence, including an empty string; this is the
-	// manager-side backstop for a direct StartJob caller); a policy with a fixed
-	// mode replaces whatever the caller sent. With neither set the caller's
-	// value passes through, which is upstream behavior.
-	if p.Mode.DisableClientMode && req.Mode != "" {
+	// The --mode flag is a server decision unless W1b explicitly opens a
+	// protected writable instance's client-mode whitelist. The tool layer
+	// handles raw-key presence; this is the manager-side backstop for direct
+	// StartJob callers and validates every non-empty client value.
+	if p.Protected() {
+		if !p.WritableParametersAllowed() || p.Mode.DisableClientMode {
+			if req.Mode != "" {
+				return StartRequest{}, fmt.Errorf("mode is not accepted by this server; the server decides whether agy runs with a mode")
+			}
+		} else if err := p.Mode.CheckClientMode(req.Mode); err != nil {
+			return StartRequest{}, err
+		}
+	} else if p.Mode.DisableClientMode && req.Mode != "" {
 		return StartRequest{}, fmt.Errorf("mode is not accepted by this server; the server decides whether agy runs with a mode")
 	}
 	if p.Mode.FixedMode != "" {

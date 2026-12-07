@@ -60,6 +60,118 @@ func TestProtectedToolsListHidesForbiddenFields(t *testing.T) {
 	}
 }
 
+// TestW1bProtectedToolsListMatchesEnabledFields pins all four independent
+// combinations. Removing a handler registration branch or putting the fields
+// back on protectedRunBase makes at least one schema assertion fail.
+func TestW1bProtectedToolsListMatchesEnabledFields(t *testing.T) {
+	root := canonicalTempDir(t)
+	for _, tc := range []struct {
+		name    string
+		mode    bool
+		schema  bool
+		managed bool
+	}{
+		{"neither", false, false, false},
+		{"mode only", true, false, false},
+		{"schema only", false, true, false},
+		{"both", true, true, false},
+		{"managed neither", false, false, true},
+		{"managed mode only", true, false, true},
+		{"managed schema only", false, true, true},
+		{"managed both", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pol := writableProtectedPolicy(t, root)
+			if tc.managed {
+				pol.SessionPolicy = policy.SessionPolicyManagedOnly
+			}
+			pol.Mode.DisableClientMode = !tc.mode
+			if !tc.mode {
+				pol.Mode.AllowedModes = nil
+			}
+			pol.InlineJSONSchemaOnly = tc.schema
+			pol.DisableJSONSchema = !tc.schema
+			m := manager.New(config.Config{StateDir: t.TempDir(), Policy: pol})
+			cs := connect(t, m, nil)
+			tools, err := cs.ListTools(t.Context(), nil)
+			if err != nil {
+				t.Fatalf("list tools: %v", err)
+			}
+			for _, name := range []string{toolAgyRun, toolAgyRunSync} {
+				var tool *mcp.Tool
+				for _, candidate := range tools.Tools {
+					if candidate.Name == name {
+						tool = candidate
+						break
+					}
+				}
+				if tool == nil {
+					t.Fatalf("tool %s missing", name)
+				}
+				props := tool.InputSchema.(map[string]any)["properties"].(map[string]any)
+				for key, want := range map[string]bool{"mode": tc.mode, "json_schema": tc.schema} {
+					_, got := props[key]
+					if got != want {
+						t.Errorf("%s %s presence = %v, want %v", name, key, got, want)
+					}
+				}
+				if _, present := props["conversation_id"]; present != tc.managed {
+					t.Errorf("%s conversation_id presence = %v, want %v", name, present, tc.managed)
+				}
+				if _, present := props["continue_latest"]; present {
+					t.Errorf("%s still advertises continue_latest", name)
+				}
+			}
+		})
+	}
+}
+
+// TestW1bTypedProtectedConversionsKeepTheWhitelistAndInlineBoundary pins the
+// typed conversion layer in addition to the manager backstop. Removing either
+// conversion check lets an out-of-whitelist mode or a path-like schema reach
+// StartJob when the field is enabled.
+func TestW1bTypedProtectedConversionsKeepTheWhitelistAndInlineBoundary(t *testing.T) {
+	root := canonicalTempDir(t)
+	pol := writableProtectedPolicy(t, root)
+	modeInput := protectedModeRunInput{protectedModeRunBase: protectedModeRunBase{
+		protectedRunBase: protectedRunBase{Prompt: "p"},
+		Mode:             "review",
+	}}
+	if _, err := modeInput.toStartRequest(pol); err != nil {
+		t.Fatalf("whitelisted mode conversion refused: %v", err)
+	}
+	modeInput.Mode = "plan"
+	if _, err := modeInput.toStartRequest(pol); err == nil {
+		t.Fatal("typed conversion accepted a mode outside the whitelist")
+	}
+
+	for _, tc := range []struct {
+		name   string
+		schema string
+		wantOK bool
+	}{
+		{"object", `{"type":"object"}`, true},
+		{"file path", "/etc/hosts", false},
+		{"array", `[]`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := protectedSchemaRunInput{protectedSchemaRunBase: protectedSchemaRunBase{
+				protectedRunBase: protectedRunBase{Prompt: "p"},
+				JSONSchema:       tc.schema,
+			}}
+			_, err := in.toStartRequest(pol)
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("schema %q conversion error = %v, wantOK=%v", tc.schema, err, tc.wantOK)
+			}
+		})
+	}
+	for _, raw := range []string{`{"mode":""}`, `{"mode":null}`, `{"mode":"plan"}`, `{"json_schema":null}`, `{"json_schema":"[]"}`} {
+		if err := validateEnabledRunKeys(pol, []byte(raw)); err == nil {
+			t.Fatalf("raw enabled-field value %s was accepted", raw)
+		}
+	}
+}
+
 // TestProtectedToolsListAdvertisesHandleUnderManagedOnly pins the managed-only
 // shape: the continuation field comes back, but described as this server's
 // opaque handle rather than a native conversation id.

@@ -139,7 +139,7 @@ func clearPolicyEnv(t *testing.T) {
 		EnvProfile, EnvAllowedRoots, EnvDefaultCwd, EnvForceSandbox,
 		EnvDisableSkipPermissions, EnvInlineJSONSchemaOnly, EnvSessionPolicy,
 		EnvDisableContinueLatest, EnvDisableAgentSelection, EnvAllowedAgents,
-		EnvAllowedModels, EnvMaxTimeout, EnvMaxConcurrency, EnvRequireHTTPToken,
+		EnvAllowedModes, EnvAllowedModels, EnvMaxTimeout, EnvMaxConcurrency, EnvRequireHTTPToken,
 		EnvInstanceID, EnvProjectID, EnvStateDir, EnvGitBin, EnvOpsIssuedFile, EnvOpsdSocket,
 		EnvHTTPSessionTimeout, EnvHTTPMaxSessions, EnvHTTPMaxInflight,
 		EnvHTTPRatePerSec, EnvStateBudget, EnvSessionTTL,

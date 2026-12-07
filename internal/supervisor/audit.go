@@ -28,6 +28,7 @@ type auditTrail struct {
 	BaselineReceipt string   `json:"baseline_receipt,omitempty"`
 	TerminalReceipt string   `json:"terminal_receipt,omitempty"`
 	OpsUnresolved   []string `json:"ops_unresolved,omitempty"`
+	Error           string   `json:"error,omitempty"`
 }
 
 // phase appends one lifecycle phase.
@@ -53,7 +54,7 @@ func (a *auditTrail) write(jobDir string) {
 // simplified audit (spawn_failed, complete) and the exit sentinel, in that
 // order. The caller returns the wrapped error.
 func failSpawn(jobDir string, id string, err error) error {
-	a := auditTrail{JobID: id, Started: time.Now().UTC(), AuditComplete: true}
+	a := auditTrail{JobID: id, Started: time.Now().UTC(), AuditComplete: true, Error: err.Error()}
 	a.phase("spawn_failed")
 	a.write(jobDir)
 	_ = jobstore.WriteExitCodeDir(jobDir, jobstore.ExitSpawnFail)

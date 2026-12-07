@@ -130,6 +130,7 @@ func readPackedRefs(snap *RefSnapshot, path string) error {
 	defer f.Close()
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 4096), 8192)
+	packedSeen := map[string]bool{}
 	for scanner.Scan() {
 		line := scanner.Text()
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -143,6 +144,16 @@ func readPackedRefs(snap *RefSnapshot, path string) error {
 		fields := strings.Fields(line)
 		if len(fields) != 2 {
 			return fmt.Errorf("malformed packed-refs line")
+		}
+		if packedSeen[fields[1]] {
+			return fmt.Errorf("packed-refs defines %s more than once", fields[1])
+		}
+		packedSeen[fields[1]] = true
+		// Loose refs override packed-refs in Git. A different packed value
+		// for a name already loaded from refs/ is therefore normal, not a
+		// conflicting definition.
+		if _, loose := snap.Refs[fields[1]]; loose {
+			continue
 		}
 		if err := addSnapshotRef(snap, fields[1], fields[0]); err != nil {
 			return err

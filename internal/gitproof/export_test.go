@@ -190,3 +190,28 @@ func TestReadSourceRefsResolvesRemoteHeadSymbolicRef(t *testing.T) {
 		t.Fatalf("symbolic remote HEAD = %+v", snap.Refs)
 	}
 }
+
+func TestReadSourceRefsLooseOverridesPacked(t *testing.T) {
+	_, source, sourceGit := proofRepo(t)
+	oldOID := proofGit(t, source, "rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(sourceGit, "packed-refs"), []byte("# pack-refs with: peeled\n"+oldOID+" refs/remotes/origin/main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	remote := filepath.Join(sourceGit, "refs", "remotes", "origin")
+	if err := os.MkdirAll(remote, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// A different syntactically valid id is enough to prove precedence; the
+	// import verifies object existence later, while this test targets reading.
+	newOID := strings.Repeat("b", 40)
+	if err := os.WriteFile(filepath.Join(remote, "main"), []byte(newOID+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := ReadSourceRefs(sourceGit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Refs["refs/remotes/origin/main"] != newOID {
+		t.Fatalf("packed ref overrode loose ref: %+v", snap.Refs)
+	}
+}

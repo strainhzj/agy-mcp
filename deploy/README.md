@@ -315,11 +315,31 @@ address and port, not the host's whole loopback.
 `launch-pi.sh` keeps the v1 snapshot/read-only defaults. Set
 `PI_WORKSPACE_KIND=copy` to materialize `PI_WORKSPACE_SRC` into
 `PI_SNAPSHOT_DIR` with hard links dereferenced, then serve a manifest-v2 /
-contract-2 instance. `live` is reserved for W2 and requires the same source
-shape checks. Writable instances require a caller ACL, an absolute trusted Git
-binary, a positive free-space threshold and the monotonic ops-issued marker at
+contract-2 instance. `live` serves `PI_WORKSPACE_SRC` in place after the same
+source shape checks plus the live-specific gates: the source must already
+contain an `.agents` directory and must not contain multiply-linked files
+(`st_nlink > 1` refuses a possible write-through alias). Both writable kinds
+require a caller ACL, an absolute trusted Git binary, a positive free-space
+threshold and the monotonic ops-issued marker at
 `$PI_CONTROL_DIR/interlock/ops-issued`. The marker directory is mounted only
 into the control plane; the worker never sees it.
+
+`PI_MOUNTS` (W2) grants the worker extra directories beyond the main
+workspace. It is a semicolon-separated list of
+`id:host_path:read_only:min_access` rows (`read_only` is `ro` or `rw`;
+`min_access` is `read-only`, `workspace-write` or `ops`), for example:
+
+```bash
+PI_MOUNTS='docs:/srv/project/docs:ro:read-only;build:/srv/project/build:rw:workspace-write'
+```
+
+The launcher derives the manifest's `mounts[]`, the workspace epoch input and
+the worker's per-access bind lines from this one spelling. Each mount is
+served at `/mounts/<id>` in the worker view; `ro` rows always bind read-only,
+and `rw` rows bind read-write only for jobs admitted at `min_access` or
+higher (a read-only job never sees a `rw` mount). Ids must be unique and
+match `[a-z0-9][a-z0-9._-]{0,31}`; host paths must be absolute, must exist,
+and must not overlap the served workspace or each other.
 
 The generated worker wrapper selects a read-only or read-write root from the
 resolved per-job access. Git config, hooks and `.agents` are always overlaid

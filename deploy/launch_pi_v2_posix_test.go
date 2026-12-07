@@ -412,6 +412,15 @@ func TestLauncherMountsManifestAndWrapper(t *testing.T) {
 	if !strings.Contains(string(wrapper), "--bind "+build+" /mounts/build") {
 		t.Fatalf("wrapper missing RW build mount: %s", wrapper)
 	}
+	outer, err := os.ReadFile(filepath.Join(root, "bwrap-mounts.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"--bind " + docs + " " + docs, "--bind " + build + " " + build} {
+		if !strings.Contains(string(outer), want) {
+			t.Fatalf("outer namespace missing mount bind %s: %s", want, outer)
+		}
+	}
 	_ = stage
 }
 

@@ -112,6 +112,7 @@ MOUNT_HOSTS=""
 MOUNT_ROS=""
 MOUNT_MINACC=""
 MOUNT_JSON="BEGIN"
+MOUNT_OUTER_BINDS=""
 if [ -n "$PI_MOUNTS" ]; then
     seen_mount_ids=" "
     seen_mount_paths=" "
@@ -132,6 +133,9 @@ if [ -n "$PI_MOUNTS" ]; then
             *) die "PI_MOUNTS row $row: id '$id' must match [a-z0-9][a-z0-9._-]{0,31}" ;; esac
         case "$id" in *[!a-z0-9._-]*) die "PI_MOUNTS row $row: id '$id' has forbidden characters" ;; esac
         case "$host" in /*) ;; *) die "PI_MOUNTS row $row ($id): host_path must be absolute" ;; esac
+        case "$host" in
+            ""|*[[:space:]]*) die "PI_MOUNTS row $row ($id): host_path must not contain whitespace" ;;
+        esac
         case "$ro" in ro|rw) ;; *) die "PI_MOUNTS row $row ($id): read_only must be ro or rw" ;; esac
         case "$minacc" in read-only|workspace-write|ops) ;; *) die "PI_MOUNTS row $row ($id): min_access must be read-only, workspace-write or ops" ;; esac
         if [ "$ro" = ro ] && [ "$minacc" != read-only ]; then
@@ -152,6 +156,11 @@ if [ -n "$PI_MOUNTS" ]; then
         MOUNT_HOSTS="$MOUNT_HOSTS $host_canon"
         MOUNT_ROS="$MOUNT_ROS $ro"
         MOUNT_MINACC="$MOUNT_MINACC $minacc"
+        # The outer namespace must carry the host tree itself: the inner
+        # wrapper binds it at /mounts/<id> and the server resolves caller
+        # paths against the host spelling, but both run inside the outer
+        # namespace where unbound host paths do not exist.
+        MOUNT_OUTER_BINDS="$MOUNT_OUTER_BINDS --bind $host_canon $host_canon"
     done <<MOUNTROWS
 $(printf '%s\n' "$PI_MOUNTS" | tr ';' '\n')
 MOUNTROWS
@@ -166,6 +175,9 @@ MOUNTROWS
         if [ "$first" = y ]; then first=n; else MOUNT_JSON="$MOUNT_JSON,"; fi
         MOUNT_JSON="$MOUNT_JSON{\"id\":\"$id\",\"host_path\":\"$host\",\"read_only\":$([ "$ro" = ro ] && echo true || echo false),\"min_access\":\"$minacc\"}"
     done
+fi
+if [ -n "$PI_MOUNTS" ] && [ "$PI_WORKSPACE_KIND" = snapshot ]; then
+    die "PI_MOUNTS requires a copy or live workspace; a snapshot instance serves no writable tree to mount beside"
 fi
 case "$PI_ACCESS_CEILING" in read-only|workspace-write|ops) ;; *) die "PI_ACCESS_CEILING must be read-only, workspace-write or ops" ;; esac
 if [ "$PI_WORKSPACE_KIND" = snapshot ] && [ "$PI_ACCESS_CEILING" != read-only ]; then
@@ -1058,6 +1070,7 @@ exec "$PI_BWRAP" \
     $INTERLOCK_BIND \
     $CGROUP_SELF_BIND \
     $OPSD_BIND \
+    $MOUNT_OUTER_BINDS \
     --die-with-parent \
     --new-session \
     -- \

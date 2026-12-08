@@ -116,6 +116,10 @@ func oracleGateway(t *testing.T) (*Gateway, UnitGraph) {
 		HistoryDir:      filepath.Join(root, "opsd", "history"),
 		OpsIssuedMarker: marker,
 		AccessCeiling:   "ops",
+		// The oracle drives the gateway directly and owns no worker cgroup;
+		// both domains are empty by construction.
+		DomainEmpty:    func() (bool, error) { return true, nil },
+		JobDomainEmpty: func(string) (bool, error) { return true, nil },
 	}
 	server, err := NewServer(cfg)
 	if err != nil {

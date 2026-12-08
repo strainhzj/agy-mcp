@@ -131,6 +131,11 @@ func oracleGateway(t *testing.T) (*Gateway, UnitGraph) {
 
 func oracleExecute(t *testing.T, g *Gateway, jobID string, action SystemdAction) ActionResult {
 	t.Helper()
+	// A ticket is only signed for an OPEN job (the production ctl /jobs/open
+	// boundary); open the job at the same serial boundary first.
+	if err := g.WithSerial(func() error { return g.Ledger().EnsureJob(jobID) }); err != nil {
+		t.Fatalf("open job %s: %v", jobID, err)
+	}
 	ticket, err := g.IssueSystemdTicket(jobID, action, time.Minute)
 	if err != nil {
 		t.Fatalf("ticket %s: %v", action.Canonical(), err)
@@ -289,14 +294,7 @@ func TestW3RealSystemdOracle(t *testing.T) {
 	})
 
 	t.Run("c_onsuccess_trigger_union", func(t *testing.T) {
-		result, err := gateway.ExecuteSystemd(context.Background(), "w3-c-onsuccess", func() string {
-			ticket, terr := gateway.IssueSystemdTicket("w3-c-onsuccess", SystemdAction{Kind: ActionStart, Unit: "agy-oracle-onsuccess.service"}, time.Minute)
-			if terr != nil {
-				t.Fatalf("ticket: %v", terr)
-			}
-			return ticket
-		}(), SystemdAction{Kind: ActionStart, Unit: "agy-oracle-onsuccess.service"})
-		_ = err
+		result := oracleExecute(t, gateway, "w3-c-onsuccess", SystemdAction{Kind: ActionStart, Unit: "agy-oracle-onsuccess.service"})
 		found := false
 		for _, name := range result.Impact.TriggerUnion {
 			if name == "agy-oracle-success.service" {

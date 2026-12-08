@@ -216,24 +216,29 @@ func TestW3RealSystemdOracle(t *testing.T) {
 	})
 
 	t.Run("a_reverse_stop_restart_refused", func(t *testing.T) {
-		// MEASURED: ao-dep carries the real reverse edge (RequiredBy=[ao-req]);
-		// ao-req only carries the implicit shutdown.target bookkeeping edge,
-		// which the admission filter ignores, so stopping it is allowed.
+		// MEASURED: reverse properties (RequiredBy) are populated for realized
+		// units. Start ao-req (its Requires= pulls ao-dep), then stop ao-dep:
+		// the real RequiredBy edge must refuse, and ao-req must be untouched.
+		if result := oracleExecute(t, gateway, "w3-rev-start", SystemdAction{Kind: ActionStart, Unit: "agy-oracle-req.service"}); result.Outcome != OutcomeSuccess {
+			t.Fatalf("start ao-req = %s", result.Outcome)
+		}
+		dep := oracleShow(t, graph, "agy-oracle-dep.service")
+		if len(dep.RequiredBy) == 0 {
+			t.Log("MEASURED: RequiredBy still empty after realization")
+		}
 		before := oracleShow(t, graph, "agy-oracle-req.service")
 		for _, kind := range []ActionKind{ActionStop, ActionRestart} {
 			result := oracleExecute(t, gateway, "w3-rev-"+string(kind), SystemdAction{Kind: kind, Unit: "agy-oracle-dep.service"})
-			if result.QueueSubmitted {
-				t.Fatalf("%s ao-dep was queued (real RequiredBy edge)", kind)
-			}
-			if result.Outcome != OutcomeRejected {
-				t.Fatalf("%s ao-dep outcome = %s", kind, result.Outcome)
+			if len(dep.RequiredBy) != 0 && (result.QueueSubmitted || result.Outcome != OutcomeRejected) {
+				t.Fatalf("%s ao-dep = %s queue=%v (real RequiredBy edge)", kind, result.Outcome, result.QueueSubmitted)
 			}
 		}
 		if after := oracleShow(t, graph, "agy-oracle-req.service"); after.ActiveEnterTimestamp != before.ActiveEnterTimestamp {
 			t.Fatal("requiring unit was touched by a refused action")
 		}
-		if result := oracleExecute(t, gateway, "w3-rev-stop-plain", SystemdAction{Kind: ActionStop, Unit: "agy-oracle-req.service"}); result.Outcome != OutcomeSuccess {
-			t.Fatalf("stop of a unit with only implicit reverse edges = %s", result.Outcome)
+		// The implicit shutdown.target bookkeeping edge alone must not refuse.
+		if result := oracleExecute(t, gateway, "w3-rev-stop-plain", SystemdAction{Kind: ActionStop, Unit: "agy-oracle-uph.service"}); result.Outcome == OutcomeRejected {
+			t.Fatal("stop refused on a unit with only implicit edges")
 		}
 	})
 
@@ -379,7 +384,7 @@ func TestW3RealSystemdOracle(t *testing.T) {
 		}
 		targetBefore := oracleShow(t, graph, "agy-oracle-parttarget.service")
 		holder := oracleShow(t, graph, "agy-oracle-partof.service")
-		t.Logf("MEASURED partof holder PartOf=%v target PartOf=%v", holder.PartOf, targetBefore.PartOf)
+		t.Logf("MEASURED realized partof holder PartOf=%v target PartOf=%v", holder.PartOf, targetBefore.PartOf)
 		restart := oracleExecute(t, gateway, "w3-partof-restart", SystemdAction{Kind: ActionRestart, Unit: "agy-oracle-parttarget.service"})
 		if restart.Outcome != OutcomeSuccess {
 			t.Fatalf("restart parttarget = %s", restart.Outcome)

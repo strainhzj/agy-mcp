@@ -407,6 +407,19 @@ func implicitSystemUnit(name string) bool {
 	if name == "shutdown.target" || name == "init.scope" {
 		return true
 	}
+	// MEASURED (real-host oracle 2026-12-08): every service automatically
+	// carries Requires=[sysinit.target system.slice]. Walking those boot
+	// infrastructure targets pulls in socket-triggered system services
+	// (systemd-journald et al.) whose trigger edges then refuse everything.
+	// They are boot bookkeeping the gateway never acts on.
+	for _, boot := range []string{
+		"sysinit.target", "basic.target", "local-fs.target", "remote-fs.target",
+		"network.target", "network-pre.target", "network-online.target",
+	} {
+		if name == boot {
+			return true
+		}
+	}
 	// MEASURED (real-host oracle 2026-12-08): walking user units through
 	// Requires/Wants pulls in slice/mount/swap/device/scope infrastructure
 	// units (local-fs.target chains, quoted dev-disk-by swaps). The gateway

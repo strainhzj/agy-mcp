@@ -275,3 +275,23 @@ func TestParseSystemctlPropertiesStripsQuotes(t *testing.T) {
 		t.Fatalf("requires parse = %#v", u.Requires)
 	}
 }
+
+func TestAnalyzeFiltersBootTargetChains(t *testing.T) {
+	// MEASURED: every service auto-carries Requires=[sysinit.target
+	// system.slice]; sysinit.target pulls socket-triggered system services.
+	// Start must not walk into them.
+	graph := StaticUnitGraph{
+		"app.service":              {Name: "app.service", ActiveState: "inactive", Requires: []string{"sysinit.target", "system.slice"}},
+		"sysinit.target":           {Name: "sysinit.target", ActiveState: "active", Wants: []string{"systemd-journald.service"}},
+		"systemd-journald.service": {Name: "systemd-journald.service", ActiveState: "active", TriggeredBy: []string{"systemd-journald.socket", "systemd-journald-dev-log.socket"}},
+	}
+	impact, err := AnalyzeSystemdAction(context.Background(), graph, SystemdAction{Kind: ActionStart, Unit: "app.service"})
+	if err != nil {
+		t.Fatalf("start refused through auto boot targets: %v", err)
+	}
+	for _, name := range impact.UnitNames {
+		if implicitSystemUnit(name) || name == "systemd-journald.service" {
+			t.Fatalf("boot chain unit %s entered impact: %v", name, impact.UnitNames)
+		}
+	}
+}

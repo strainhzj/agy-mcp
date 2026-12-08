@@ -639,15 +639,12 @@ func (c CommandSystemd) ExecuteSystemd(ctx context.Context, action SystemdAction
 	if !filepath.IsAbs(c.Path) {
 		return SystemdExecution{}, fmt.Errorf("%w: systemctl path must be absolute", ErrActionRejected)
 	}
-	// MEASURED (systemctl usage): --wait is only valid with start and
-	// restart. Every other verb must run without it; the unit state is then
-	// polled to a stable point before classification.
-	var args []string
-	if action.Kind == ActionStart || action.Kind == ActionRestart {
-		args = []string{"--no-pager", "--quiet", "--wait", string(action.Kind), action.Unit}
-	} else {
-		args = []string{"--no-pager", "--quiet", string(action.Kind), action.Unit}
-	}
+	// MEASURED (real-host oracle 2026-12-08): --wait with start on a
+	// RemainAfterExit unit never returns -- it waits for the unit to
+	// TERMINATE again. Plain systemctl verbs are already synchronous (they
+	// return when the job completes), so no --wait anywhere; the unit state
+	// is then polled to a stable point before classification.
+	args := []string{"--no-pager", "--quiet", string(action.Kind), action.Unit}
 	cmd := exec.CommandContext(ctx, c.Path, args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

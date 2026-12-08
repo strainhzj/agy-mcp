@@ -322,7 +322,7 @@ func AnalyzeSystemdActionWithLimit(ctx context.Context, graph UnitGraph, action 
 			}{name: target, trigger: true})
 		}
 		for _, relation := range directionRules {
-			members := u.relation(relation.Relation)
+			members := filterImplicitUnits(u.relation(relation.Relation))
 			if len(members) != 0 && (action.Kind == ActionStop || action.Kind == ActionRestart) && isReverseRelation(relation.Relation) {
 				return Impact{}, fmt.Errorf("%w: %s relation %s would propagate a stop/restart composite", ErrActionRejected, u.Name, relation.Relation)
 			}
@@ -393,6 +393,27 @@ func AnalyzeSystemdActionWithLimit(ctx context.Context, graph UnitGraph, action 
 	}
 	sort.Strings(impact.UnitNames)
 	return impact, nil
+}
+
+// implicitSystemUnit reports units systemd adds to dependency properties as
+// bookkeeping rather than real dependencies. MEASURED against the real-host
+// oracle (2026-12-08): every unit reports Conflicts=shutdown.target (and it
+// appears in RequiredBy), and target/slice bookkeeping walks into -.slice.
+// Without filtering, every stop/restart was refused and every start walked
+// into slices that systemctl cannot even show. The gateway never acts on
+// these units and systemd never propagates service stops into them.
+func implicitSystemUnit(name string) bool {
+	return name == "shutdown.target" || name == "init.scope" || strings.HasSuffix(name, ".slice")
+}
+
+func filterImplicitUnits(names []string) []string {
+	out := names[:0:0]
+	for _, name := range names {
+		if !implicitSystemUnit(name) {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 func isReverseRelation(relation UnitRelation) bool {

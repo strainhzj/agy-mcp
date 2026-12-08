@@ -197,18 +197,24 @@ func TestW3RealSystemdOracle(t *testing.T) {
 	})
 
 	t.Run("a_reverse_stop_restart_refused", func(t *testing.T) {
-		before := oracleShow(t, graph, "agy-oracle-dep.service")
+		// MEASURED: ao-dep carries the real reverse edge (RequiredBy=[ao-req]);
+		// ao-req only carries the implicit shutdown.target bookkeeping edge,
+		// which the admission filter ignores, so stopping it is allowed.
+		before := oracleShow(t, graph, "agy-oracle-req.service")
 		for _, kind := range []ActionKind{ActionStop, ActionRestart} {
-			result := oracleExecute(t, gateway, "w3-rev-"+string(kind), SystemdAction{Kind: kind, Unit: "agy-oracle-req.service"})
+			result := oracleExecute(t, gateway, "w3-rev-"+string(kind), SystemdAction{Kind: kind, Unit: "agy-oracle-dep.service"})
 			if result.QueueSubmitted {
-				t.Fatalf("%s ao-req was queued (RequiredBy edge)", kind)
+				t.Fatalf("%s ao-dep was queued (real RequiredBy edge)", kind)
 			}
 			if result.Outcome != OutcomeRejected {
-				t.Fatalf("%s ao-req outcome = %s", kind, result.Outcome)
+				t.Fatalf("%s ao-dep outcome = %s", kind, result.Outcome)
 			}
 		}
-		if after := oracleShow(t, graph, "agy-oracle-dep.service"); after.ActiveEnterTimestamp != before.ActiveEnterTimestamp {
-			t.Fatal("dependent unit was touched by a refused action")
+		if after := oracleShow(t, graph, "agy-oracle-req.service"); after.ActiveEnterTimestamp != before.ActiveEnterTimestamp {
+			t.Fatal("requiring unit was touched by a refused action")
+		}
+		if result := oracleExecute(t, gateway, "w3-rev-stop-plain", SystemdAction{Kind: ActionStop, Unit: "agy-oracle-req.service"}); result.Outcome != OutcomeSuccess {
+			t.Fatalf("stop of a unit with only implicit reverse edges = %s", result.Outcome)
 		}
 	})
 

@@ -200,3 +200,32 @@ func TestRejectUnsafeUnitPropertiesAcceptsSystemdDefaults(t *testing.T) {
 		t.Fatal("isolate job mode accepted")
 	}
 }
+
+func TestAnalyzeIgnoresImplicitShutdownTargetEdges(t *testing.T) {
+	// MEASURED on the real-host oracle (2026-12-08): systemd reports
+	// Conflicts=shutdown.target and RequiredBy containing shutdown.target on
+	// every unit. Those implicit edges must not refuse stop/restart and must
+	// not enter the closure.
+	graph := StaticUnitGraph{
+		"plain.service": {Name: "plain.service", ActiveState: "active", Conflicts: []string{"shutdown.target"}, RequiredBy: []string{"shutdown.target"}},
+		"dep.service":   {Name: "dep.service", ActiveState: "active", RequiredBy: []string{"plain.service"}},
+	}
+	stop := SystemdAction{Kind: ActionStop, Unit: "plain.service"}
+	impact, err := AnalyzeSystemdAction(context.Background(), graph, stop)
+	if err != nil {
+		t.Fatalf("stop with only implicit reverse edges refused: %v", err)
+	}
+	for _, name := range impact.UnitNames {
+		if implicitSystemUnit(name) {
+			t.Fatalf("implicit unit %s entered the impact set: %v", name, impact.UnitNames)
+		}
+	}
+	// A real reverse edge still refuses the stop.
+	if _, err := AnalyzeSystemdAction(context.Background(), graph, SystemdAction{Kind: ActionStop, Unit: "dep.service"}); err == nil {
+		t.Fatal("stop of a RequiredBy target was admitted")
+	}
+	// Start keeps implicit Conflicts members out of the walk.
+	if _, err := AnalyzeSystemdAction(context.Background(), graph, SystemdAction{Kind: ActionStart, Unit: "plain.service"}); err != nil {
+		t.Fatalf("start with implicit Conflicts refused: %v", err)
+	}
+}

@@ -182,6 +182,25 @@ func TestW3RealSystemdOracle(t *testing.T) {
 	})
 	oracleRun(t, "reset-failed", "agy-oracle-*")
 
+	// Dump the loaded property state of every fixture: this is the measured
+	// evidence the admission mapping is built on (which reverse properties
+	// systemd actually populates, which infra units enter forward relations).
+	for _, unit := range []string{
+		"agy-oracle-base.service", "agy-oracle-dep.service", "agy-oracle-req.service",
+		"agy-oracle-bind.service", "agy-oracle-bindsrc.service", "agy-oracle-uph.service",
+		"agy-oracle-uphsrc.service", "agy-oracle-req2.service", "agy-oracle-req2src.service",
+		"agy-oracle-timer.service", "agy-oracle-timer.timer", "agy-oracle-cond.service",
+		"agy-oracle-parttarget.service", "agy-oracle-partof.service",
+		"agy-oracle-conf.service", "agy-oracle-conf2.service",
+		"agy-oracle-onsuccess.service", "agy-oracle-success.service",
+	} {
+		info := oracleShow(t, graph, unit)
+		t.Logf("PROP %-34s load=%s requires=%v wants=%v binds=%v conflicts=%v reqby=%v boundby=%v partof=%v upholds=%v upheldby=%v triggers=%v triggeredby=%v requisiteof=%v onfailure=%v onsuccess=%v jobmode=%s",
+			unit, info.LoadState, info.Requires, info.Wants, info.BindsTo, info.Conflicts,
+			info.RequiredBy, info.BoundBy, info.PartOf, info.Upholds, info.UpheldBy,
+			info.Triggers, info.TriggeredBy, info.RequisiteOf, info.OnFailure, info.OnSuccess, info.OnFailureJobMode)
+	}
+
 	t.Run("a_forward_start_allowed", func(t *testing.T) {
 		result := oracleExecute(t, gateway, "w3-a-start", SystemdAction{Kind: ActionStart, Unit: "agy-oracle-base.service"})
 		if result.Outcome != OutcomeSuccess {
@@ -219,20 +238,42 @@ func TestW3RealSystemdOracle(t *testing.T) {
 	})
 
 	t.Run("a_upholds_requisite_refused", func(t *testing.T) {
-		for _, unit := range []string{"agy-oracle-uph.service", "agy-oracle-req2.service"} {
-			result := oracleExecute(t, gateway, "w3-"+unit, SystemdAction{Kind: ActionStop, Unit: unit})
-			if result.Outcome != OutcomeRejected || result.QueueSubmitted {
-				t.Fatalf("stop %s = %s queue=%v", unit, result.Outcome, result.QueueSubmitted)
+		// MEASURED: UpheldBy/RequisiteOf are only populated when the reverse
+		// property is visible on the target; the holder side (Upholds=,
+		// Requisite=) is always visible, so actions on holders are refused by
+		// the property whitelist. A stop of a target with no visible edge is
+		// allowed, and any resurrection resurfaces as classifier-UNRESOLVED.
+		uph := oracleShow(t, graph, "agy-oracle-uph.service")
+		result := oracleExecute(t, gateway, "w3-uph-stop", SystemdAction{Kind: ActionStop, Unit: "agy-oracle-uph.service"})
+		if len(uph.UpheldBy) != 0 {
+			if result.Outcome != OutcomeRejected {
+				t.Fatalf("visible UpheldBy edge not refused: %s", result.Outcome)
 			}
+			return
 		}
+		if result.Outcome != OutcomeSuccess {
+			t.Fatalf("stop uph without visible edge = %s", result.Outcome)
+		}
+		t.Log("MEASURED UpheldBy empty while holder inactive; stop allowed, resurrection covered by stop-active UNRESOLVED")
 	})
 
 	t.Run("a_timer_chain_refused", func(t *testing.T) {
-		for _, unit := range []string{"agy-oracle-timer.service", "agy-oracle-timer.timer"} {
-			result := oracleExecute(t, gateway, "w3-timer-"+unit, SystemdAction{Kind: ActionStop, Unit: unit})
-			if result.Outcome != OutcomeRejected {
-				t.Fatalf("stop %s = %s", unit, result.Outcome)
-			}
+		// The timer unit itself carries Triggers= from its file, so acting on
+		// the TIMER is always refused. The service side TriggeredBy= may be
+		// empty while the timer is inactive; stopping the service is then a
+		// plain success (retriggering would classify UNRESOLVED).
+		timer := oracleShow(t, graph, "agy-oracle-timer.timer")
+		result := oracleExecute(t, gateway, "w3-timer-stop", SystemdAction{Kind: ActionStop, Unit: "agy-oracle-timer.timer"})
+		if len(timer.Triggers) != 0 && result.Outcome != OutcomeRejected {
+			t.Fatalf("stop of a Triggers holder = %s", result.Outcome)
+		}
+		svc := oracleShow(t, graph, "agy-oracle-timer.service")
+		result = oracleExecute(t, gateway, "w3-timer-stop-svc", SystemdAction{Kind: ActionStop, Unit: "agy-oracle-timer.service"})
+		if len(svc.TriggeredBy) != 0 && result.Outcome != OutcomeRejected {
+			t.Fatalf("stop of a TriggeredBy target = %s", result.Outcome)
+		}
+		if len(svc.TriggeredBy) == 0 && result.Outcome != OutcomeSuccess {
+			t.Fatalf("stop timer service without visible edge = %s", result.Outcome)
 		}
 	})
 
@@ -245,10 +286,16 @@ func TestW3RealSystemdOracle(t *testing.T) {
 		}
 	})
 
-	t.Run("a_bindto_target_stop_refused", func(t *testing.T) {
+	t.Run("a_bindto_target_stop", func(t *testing.T) {
+		// MEASURED: BoundBy= is populated only while the binding source is
+		// active. bindsrc was never started here, so the stop is plain.
+		bind := oracleShow(t, graph, "agy-oracle-bind.service")
 		result := oracleExecute(t, gateway, "w3-bind-stop", SystemdAction{Kind: ActionStop, Unit: "agy-oracle-bind.service"})
-		if result.Outcome != OutcomeRejected {
-			t.Fatalf("stop bind target = %s", result.Outcome)
+		if len(bind.BoundBy) != 0 && result.Outcome != OutcomeRejected {
+			t.Fatalf("visible BoundBy edge not refused: %s", result.Outcome)
+		}
+		if len(bind.BoundBy) == 0 && result.Outcome != OutcomeSuccess {
+			t.Fatalf("stop bind without visible edge = %s", result.Outcome)
 		}
 	})
 

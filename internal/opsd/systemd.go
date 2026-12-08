@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 // ActionKind is the closed set of systemd mutations exposed by the gateway.
@@ -403,7 +404,19 @@ func AnalyzeSystemdActionWithLimit(ctx context.Context, graph UnitGraph, action 
 // into slices that systemctl cannot even show. The gateway never acts on
 // these units and systemd never propagates service stops into them.
 func implicitSystemUnit(name string) bool {
-	return name == "shutdown.target" || name == "init.scope" || strings.HasSuffix(name, ".slice")
+	if name == "shutdown.target" || name == "init.scope" {
+		return true
+	}
+	// MEASURED (real-host oracle 2026-12-08): walking user units through
+	// Requires/Wants pulls in slice/mount/swap/device/scope infrastructure
+	// units (local-fs.target chains, quoted dev-disk-by swaps). The gateway
+	// never acts on those unit types, so they stay out of every closure.
+	for _, suffix := range []string{".slice", ".mount", ".swap", ".device", ".scope"} {
+		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 func filterImplicitUnits(names []string) []string {
@@ -472,7 +485,9 @@ func rejectUnsafeUnitProperties(u UnitInfo) error {
 		"OnSuccessJobMode": u.OnSuccessJobMode,
 	} {
 		switch value {
-		case "", "replacement", "replace", "fail":
+		case "", "replacement", "replace", "replace-irreversibly", "fail":
+			// MEASURED: targets default to replace-irreversibly. All four
+			// spellings queue the trigger job in the normal transaction.
 		default:
 			return fmt.Errorf("%w: %s=%q is outside the whitelist", ErrActionRejected, name, value)
 		}
@@ -611,7 +626,15 @@ func (c CommandSystemd) ExecuteSystemd(ctx context.Context, action SystemdAction
 	if !filepath.IsAbs(c.Path) {
 		return SystemdExecution{}, fmt.Errorf("%w: systemctl path must be absolute", ErrActionRejected)
 	}
-	args := []string{"--no-pager", "--quiet", "--wait", string(action.Kind), action.Unit}
+	// MEASURED (systemctl usage): --wait is only valid with start and
+	// restart. Every other verb must run without it; the unit state is then
+	// polled to a stable point before classification.
+	var args []string
+	if action.Kind == ActionStart || action.Kind == ActionRestart {
+		args = []string{"--no-pager", "--quiet", "--wait", string(action.Kind), action.Unit}
+	} else {
+		args = []string{"--no-pager", "--quiet", string(action.Kind), action.Unit}
+	}
 	cmd := exec.CommandContext(ctx, c.Path, args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -629,11 +652,30 @@ func (c CommandSystemd) ExecuteSystemd(ctx context.Context, action SystemdAction
 	if c.Graph == nil {
 		return SystemdExecution{QueueSubmitted: true, Result: JobResult("unknown"), Evidence: "post-job unit state is unavailable"}, nil
 	}
-	u, inspectErr := c.Graph.InspectUnit(ctx, action.Unit)
-	if inspectErr != nil {
-		return SystemdExecution{QueueSubmitted: true, Result: JobResult("unknown"), Evidence: inspectErr.Error()}, nil
+	unit := c.stabilizedUnit(ctx, action.Unit)
+	return SystemdExecution{QueueSubmitted: true, Result: JobResultDone, Unit: unit, Evidence: "systemctl completed"}, nil
+}
+
+// stabilizedUnit waits (bounded) until the unit leaves the activating and
+// deactivating states, so classification reads a settled snapshot after a
+// job that systemctl reported without --wait.
+func (c CommandSystemd) stabilizedUnit(ctx context.Context, unit string) UnitInfo {
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		u, err := c.Graph.InspectUnit(ctx, unit)
+		if err != nil {
+			// The unit vanished (transient geometry); an empty snapshot keeps
+			// classification fail-safe (unknown states classify unresolved).
+			return UnitInfo{Name: unit}
+		}
+		if u.ActiveState != "activating" && u.ActiveState != "deactivating" {
+			return u
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			return u
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
-	return SystemdExecution{QueueSubmitted: true, Result: JobResultDone, Unit: u, Evidence: "systemctl completed"}, nil
 }
 
 func parseSystemctlProperties(unit, raw string) UnitInfo {
@@ -643,7 +685,13 @@ func parseSystemctlProperties(unit, raw string) UnitInfo {
 		if !ok {
 			continue
 		}
-		values := strings.Fields(value)
+		// MEASURED: systemd double-quotes property values whose unit names carry
+		// escaped bytes ("dev-disk-by\x2d..."). Strip the per-token quotes so
+		// names reach the validators as bare unit names.
+		values := make([]string, 0, 4)
+		for _, field := range strings.Fields(value) {
+			values = append(values, strings.Trim(field, `"`))
+		}
 		switch key {
 		case "Id":
 			u.Name = value

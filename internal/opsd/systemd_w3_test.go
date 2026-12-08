@@ -229,3 +229,49 @@ func TestAnalyzeIgnoresImplicitShutdownTargetEdges(t *testing.T) {
 		t.Fatalf("start with implicit Conflicts refused: %v", err)
 	}
 }
+
+func TestRejectUnsafeAcceptsReplaceIrreversibly(t *testing.T) {
+	// MEASURED: targets report OnFailureJobMode=replace-irreversibly by
+	// default; the whitelist must admit it or every start walking a target
+	// is refused.
+	u := UnitInfo{Name: "local-fs.target", OnFailureJobMode: "replace-irreversibly"}
+	if err := rejectUnsafeUnitProperties(u); err != nil {
+		t.Fatalf("target default job mode refused: %v", err)
+	}
+	u.OnFailureJobMode = "flush"
+	if err := rejectUnsafeUnitProperties(u); err == nil {
+		t.Fatal("flush job mode accepted")
+	}
+}
+
+func TestAnalyzeFiltersInfraUnitTypes(t *testing.T) {
+	// MEASURED: forward Wants/Requires on real units pull in mount/swap/
+	// device infrastructure (quoted dev-disk-by escapes included). The
+	// closure must stay on actable units.
+	graph := StaticUnitGraph{
+		"app.service":     {Name: "app.service", ActiveState: "inactive", Wants: []string{"dev-disk-by\x2ddiskseq-3.swap", "local-fs.target", "data.mount"}},
+		"local-fs.target": {Name: "local-fs.target", ActiveState: "active", OnFailureJobMode: "replace-irreversibly", Wants: []string{"data.mount"}},
+		"data.mount":      {Name: "data.mount", ActiveState: "active"},
+	}
+	impact, err := AnalyzeSystemdAction(context.Background(), graph, SystemdAction{Kind: ActionStart, Unit: "app.service"})
+	if err != nil {
+		t.Fatalf("start with infra deps refused: %v", err)
+	}
+	for _, name := range impact.UnitNames {
+		if implicitSystemUnit(name) {
+			t.Fatalf("infra unit %s entered impact: %v", name, impact.UnitNames)
+		}
+	}
+}
+
+func TestParseSystemctlPropertiesStripsQuotes(t *testing.T) {
+	// MEASURED: systemd quotes property values whose unit names contain
+	// escaped bytes; the parser must hand validators bare names.
+	u := parseSystemctlProperties("app.service", "Wants=\"dev-disk-by\\x2ddiskseq-3.swap\" local-fs.target\nRequires=\n")
+	if len(u.Wants) != 2 || u.Wants[0] != `dev-disk-by\x2ddiskseq-3.swap` || u.Wants[1] != "local-fs.target" {
+		t.Fatalf("wants parse = %#v", u.Wants)
+	}
+	if len(u.Requires) != 0 {
+		t.Fatalf("requires parse = %#v", u.Requires)
+	}
+}

@@ -99,7 +99,7 @@ func oracleUnit(name string, extra string) string {
 	return body
 }
 
-func oracleGateway(t *testing.T) (*Gateway, UnitGraph) {
+func oracleGateway(t *testing.T, systemdPath string) (*Gateway, UnitGraph) {
 	t.Helper()
 	root := t.TempDir()
 	secret := make([]byte, 32)
@@ -116,6 +116,7 @@ func oracleGateway(t *testing.T) (*Gateway, UnitGraph) {
 		HistoryDir:      filepath.Join(root, "opsd", "history"),
 		OpsIssuedMarker: marker,
 		AccessCeiling:   "ops",
+		SystemdPath:     systemdPath,
 		// The oracle drives the gateway directly and owns no worker cgroup;
 		// both domains are empty by construction.
 		DomainEmpty:    func() (bool, error) { return true, nil },
@@ -152,8 +153,8 @@ func oracleExecute(t *testing.T, g *Gateway, jobID string, action SystemdAction)
 func TestW3RealSystemdOracle(t *testing.T) {
 	systemctl := oracleSystemctl(t)
 	_ = systemctl
-	graph := CommandSystemd{Path: "/usr/bin/systemctl"}
-	gateway, _ := oracleGateway(t)
+	systemctlPath := oracleSystemctl(t)
+	gateway, graph := oracleGateway(t, systemctlPath)
 
 	oracleWriteUnits(t, map[string]string{
 		"agy-oracle-base.service":       oracleUnit("base", ""),

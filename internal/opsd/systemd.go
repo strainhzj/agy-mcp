@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -184,6 +185,10 @@ type UnitInfo struct {
 	// reports it. It identifies one activation across snapshots, which the
 	// real-host oracle uses to prove that a refused action touched nothing.
 	ActiveEnterTimestamp string
+	// ActiveEnterTimestampMonotonic is the same activation in CLOCK_MONOTONIC
+	// microseconds: sub-second resolution, which distinguishes a restart that
+	// lands within the same wall-clock second.
+	ActiveEnterTimestampMonotonic uint64
 }
 
 func (u UnitInfo) relation(r UnitRelation) []string {
@@ -307,7 +312,7 @@ func AnalyzeSystemdActionWithLimit(ctx context.Context, graph UnitGraph, action 
 			return Impact{}, fmt.Errorf("%w: graph returned mismatched unit identity", ErrActionRejected)
 		}
 		if err := rejectUnsafeUnitProperties(u); err != nil {
-			return Impact{}, fmt.Errorf("unit %s: %w", u.Name, err)
+			return Impact{}, fmt.Errorf("unit %s (via %s): %w", u.Name, item.via, err)
 		}
 		impact.Units = append(impact.Units, u)
 		if item.trigger {
@@ -386,7 +391,9 @@ func AnalyzeSystemdActionWithLimit(ctx context.Context, graph UnitGraph, action 
 		// A try-restart closure is conservative even for forward edges on a
 		// reverse member. Do not use its current ActiveState to prune it.
 		if action.Kind == ActionTryRestart {
-			for _, members := range [][]string{u.Requires, u.Wants, u.BindsTo} {
+			for _, members := range [][]string{
+				filterImplicitUnits(u.Requires), filterImplicitUnits(u.Wants), filterImplicitUnits(u.BindsTo),
+			} {
 				for _, target := range members {
 					if !safeUnitName(target) {
 						return Impact{}, fmt.Errorf("%w: unsafe try-restart target %q", ErrActionRejected, target)
@@ -641,7 +648,7 @@ func (c CommandSystemd) InspectUnit(ctx context.Context, unit string) (UnitInfo,
 		"Triggers", "TriggeredBy", "Upholds", "UpheldBy", "Requisite", "RequisiteOf",
 		"OnFailure", "OnSuccess", "OnFailureJobMode", "OnSuccessJobMode", "StartLimitAction",
 		"JobTimeoutAction", "FailureAction", "SuccessAction", "ConditionResult", "AssertResult",
-		"ExecMainStartTimestamp", "ActiveEnterTimestamp",
+		"ExecMainStartTimestamp", "ActiveEnterTimestamp", "ActiveEnterTimestampMonotonic",
 	}
 	args := []string{"show", "--no-pager", "--property=" + strings.Join(properties, ","), unit}
 	out, err := exec.CommandContext(ctx, c.Path, args...).Output()
@@ -793,6 +800,11 @@ func parseSystemctlProperties(unit, raw string) UnitInfo {
 			if value != "" {
 				u.PassedActivating = true
 				u.ActiveEnterTimestamp = value
+			}
+		case "ActiveEnterTimestampMonotonic":
+			if n, err := strconv.ParseUint(value, 10, 64); err == nil && n != 0 {
+				u.PassedActivating = true
+				u.ActiveEnterTimestampMonotonic = n
 			}
 		}
 	}

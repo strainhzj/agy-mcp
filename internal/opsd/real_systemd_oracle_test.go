@@ -396,8 +396,10 @@ func TestW3RealSystemdOracle(t *testing.T) {
 		}
 		targetAfter := oracleShow(t, graph, "agy-oracle-parttarget.service")
 		follower := oracleShow(t, graph, "agy-oracle-partof.service")
-		followerMoved := follower.ActiveEnterTimestamp != holder.ActiveEnterTimestamp
-		if targetAfter.ActiveEnterTimestamp == targetBefore.ActiveEnterTimestamp {
+		// A restart can land within the same wall-clock second; the monotonic
+		// clock carries sub-second resolution.
+		followerMoved := follower.ActiveEnterTimestampMonotonic != holder.ActiveEnterTimestampMonotonic
+		if targetAfter.ActiveEnterTimestampMonotonic == targetBefore.ActiveEnterTimestampMonotonic {
 			t.Fatal("restart of target did not take effect")
 		}
 		if !followerMoved {

@@ -117,7 +117,13 @@ var directionRules = []DirectionRule{
 	{Relation: RelationBindsTo, Start: "start"},
 	{Relation: RelationRequiredBy, TryRestart: "try-restart"},
 	{Relation: RelationBoundBy, TryRestart: "try-restart"},
-	{Relation: RelationConsistsOf, TryRestart: "try-restart"},
+	// MEASURED (real-host oracle): after realization the PartOf TARGET
+	// exposes its followers under ConsistsOf. PartOf follow semantics apply:
+	// stop/restart of the target propagates into the followers, so the
+	// members join the impact set (stop direction) instead of refusing. On
+	// slices ConsistsOf is the ordinary slice membership, which the implicit
+	// filter removes before this rule is consulted.
+	{Relation: RelationConsistsOf, Stop: "stop", Restart: "stop", TryRestart: "try-restart"},
 	{Relation: RelationPartOf, Stop: "stop", Restart: "stop", TryRestart: "stop"},
 	{Relation: RelationConflicts, Start: "stop", Stop: "stop"},
 	{Relation: RelationPropagatesStop, Stop: "stop"},
@@ -272,6 +278,7 @@ func AnalyzeSystemdActionWithLimit(ctx context.Context, graph UnitGraph, action 
 	impact.Root = action.Unit
 	queue := []struct {
 		name    string
+		via     string
 		trigger bool
 	}{{name: action.Unit}}
 	seen := map[string]bool{}
@@ -283,7 +290,7 @@ func AnalyzeSystemdActionWithLimit(ctx context.Context, graph UnitGraph, action 
 			continue
 		}
 		if !safeUnitName(item.name) {
-			return Impact{}, fmt.Errorf("%w: unsafe unit in closure %q", ErrActionRejected, item.name)
+			return Impact{}, fmt.Errorf("%w: unsafe unit %q in closure (via %s)", ErrActionRejected, item.name, item.via)
 		}
 		seen[item.name] = true
 		if len(seen) > maxUnits {
@@ -319,12 +326,14 @@ func AnalyzeSystemdActionWithLimit(ctx context.Context, graph UnitGraph, action 
 			}
 			queue = append(queue, struct {
 				name    string
+				via     string
 				trigger bool
-			}{name: target, trigger: true})
+			}{name: target, via: u.Name + " OnFailure/OnSuccess", trigger: true})
 		}
 		for _, relation := range directionRules {
 			members := filterImplicitUnits(u.relation(relation.Relation))
-			if len(members) != 0 && (action.Kind == ActionStop || action.Kind == ActionRestart) && isReverseRelation(relation.Relation) {
+			followPartOf := relation.Relation == RelationConsistsOf && !strings.HasSuffix(u.Name, ".slice")
+			if len(members) != 0 && !followPartOf && (action.Kind == ActionStop || action.Kind == ActionRestart) && isReverseRelation(relation.Relation) {
 				return Impact{}, fmt.Errorf("%w: %s relation %s would propagate a stop/restart composite", ErrActionRejected, u.Name, relation.Relation)
 			}
 			direction := ruleDirection(relation, action.Kind)
@@ -344,8 +353,9 @@ func AnalyzeSystemdActionWithLimit(ctx context.Context, graph UnitGraph, action 
 					}
 					queue = append(queue, struct {
 						name    string
+						via     string
 						trigger bool
-					}{name: target})
+					}{name: target, via: u.Name + " " + string(relation.Relation)})
 				}
 			}
 			if direction == "start" && action.Kind == ActionStart {
@@ -355,8 +365,9 @@ func AnalyzeSystemdActionWithLimit(ctx context.Context, graph UnitGraph, action 
 					}
 					queue = append(queue, struct {
 						name    string
+						via     string
 						trigger bool
-					}{name: target})
+					}{name: target, via: u.Name + " " + string(relation.Relation)})
 				}
 			}
 			if direction == "try-restart" && action.Kind == ActionTryRestart {
@@ -366,8 +377,9 @@ func AnalyzeSystemdActionWithLimit(ctx context.Context, graph UnitGraph, action 
 					}
 					queue = append(queue, struct {
 						name    string
+						via     string
 						trigger bool
-					}{name: target})
+					}{name: target, via: u.Name + " " + string(relation.Relation)})
 				}
 			}
 		}
@@ -381,8 +393,9 @@ func AnalyzeSystemdActionWithLimit(ctx context.Context, graph UnitGraph, action 
 					}
 					queue = append(queue, struct {
 						name    string
+						via     string
 						trigger bool
-					}{name: target})
+					}{name: target, via: u.Name + " try-restart"})
 				}
 			}
 		}
@@ -544,18 +557,27 @@ const (
 func ClassifySystemdJobResult(action ActionKind, result JobResult, unit UnitInfo) JobOutcome {
 	switch result {
 	case JobResultDone:
+		// MEASURED: a failed ExecStop still yields systemctl exit 0; the
+		// unit lands in the failed state, so the post-job snapshot decides.
+		if unit.ActiveState == "failed" {
+			return OutcomeFailed
+		}
+		if action == ActionStop {
+			if unit.ActiveState == "active" {
+				// MEASURED risk: a stop that a hidden Upholds= edge undoes,
+				// or any stop that did not take effect, stays active.
+				return OutcomeUnresolved
+			}
+			// Inactive: the stop took effect (or was a no-op skip).
+			return OutcomeSuccess
+		}
+		// Condition skips are a start-family phenomenon: v257 runs the job
+		// to done and leaves the unit inactive.
 		if unit.ActiveState == "inactive" && unit.ConditionKnown && !unit.ConditionsMet {
 			return OutcomeSkipped
 		}
-		if action == ActionTryRestart && unit.ActiveState == "inactive" && !unit.PassedActivating {
+		if action != ActionReload && unit.ActiveState == "inactive" && !unit.PassedActivating {
 			return OutcomeSkipped
-		}
-		if (action == ActionStart || action == ActionRestart || action == ActionTryRestart || action == ActionReload) &&
-			unit.ActiveState == "inactive" && !unit.PassedActivating {
-			return OutcomeSkipped
-		}
-		if action == ActionStop && unit.ActiveState == "active" {
-			return OutcomeUnresolved
 		}
 		return OutcomeSuccess
 	case JobResultSkipped:

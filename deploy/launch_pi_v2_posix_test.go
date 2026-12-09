@@ -707,7 +707,7 @@ func TestLauncherMountsOpsRowNeedsOpsCeiling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"--ro-bind /stage/bin/agy-ops /agy/agy-ops", "  $ops_bind \\", "ops_bind=\"\"", "[ -S \"/run/agy-ops/jobs/$AGY_WORKER_OPS_JOB_ID.sock\" ]"} {
+	for _, want := range []string{"--ro-bind /stage/bin/agy-ops /agy/agy-ops", "  $ops_bind \\", "ops_bind=\"\"", "[ -S \"$jobs_dir/$AGY_WORKER_OPS_JOB_ID.sock\" ]"} {
 		if !strings.Contains(string(wrapperText), want) {
 			t.Fatalf("ops wrapper missing %q", want)
 		}
@@ -750,8 +750,12 @@ func opsCeilingAccessAtRuntime(t *testing.T, stage, root, docs, build, opsdir, j
 		t.Fatalf("read-only wrapper leaked rw mounts: %s", roLog)
 	}
 	// The ops job with its id binds exactly its own socket, at the fixed
-	// in-namespace path the narrow client dials.
-	opsJobLog, err := runWrapperForAccess(t, stage, root, "ops", "G", "AGY_WORKER_OPS_JOB_ID=j1")
+	// in-namespace path the narrow client dials. AGY_OPS_JOBS_DIR points the
+	// wrapper's existence check at the fixture dir: the production default
+	// (/run/agy-ops/jobs) exists only inside the namespace the launcher
+	// builds, which the fake bwrap here does not construct.
+	opsJobLog, err := runWrapperForAccess(t, stage, root, "ops", "G",
+		"AGY_WORKER_OPS_JOB_ID=j1", "AGY_OPS_JOBS_DIR="+filepath.Dir(jobSock))
 	if err != nil {
 		t.Fatalf("ops wrapper run with job id: %v", err)
 	}
@@ -760,7 +764,8 @@ func opsCeilingAccessAtRuntime(t *testing.T, stage, root, docs, build, opsdir, j
 	}
 	// Without a socket that exists the bind is skipped: fail-safe, no
 	// socket, agy-ops calls fail at connect.
-	opsNoSockLog, err := runWrapperForAccess(t, stage, root, "ops", "G", "AGY_WORKER_OPS_JOB_ID=missing")
+	opsNoSockLog, err := runWrapperForAccess(t, stage, root, "ops", "G",
+		"AGY_WORKER_OPS_JOB_ID=missing", "AGY_OPS_JOBS_DIR="+filepath.Dir(jobSock))
 	if err != nil {
 		t.Fatalf("ops wrapper run with unknown job id: %v", err)
 	}

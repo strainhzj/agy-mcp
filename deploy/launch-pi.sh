@@ -827,8 +827,15 @@ fi
     # the narrow client dials, so no host path or other job's socket ever
     # exists in the worker view.
     printf 'ops_bind=""\n'
-    printf 'if [ "$access" = ops ] && [ -n "${AGY_WORKER_OPS_JOB_ID:-}" ] && [ -S "/run/agy-ops/jobs/$AGY_WORKER_OPS_JOB_ID.sock" ]; then\n'
-    printf '    ops_bind="--bind /run/agy-ops/jobs/$AGY_WORKER_OPS_JOB_ID.sock /run/agy-ops/job.sock"\n'
+    # AGY_OPS_JOBS_DIR overrides the jobs dir only for launch fixtures that
+    # run the wrapper without the namespace; it is never set in production
+    # (the default is the namespaced path), and the supervisor's strict
+    # worker env allowlist means the worker cannot inject it either: the
+    # bind happens here, from the supervisor-provided environment, before
+    # agy exists.
+    printf 'jobs_dir="${AGY_OPS_JOBS_DIR:-/run/agy-ops/jobs}"\n'
+    printf 'if [ "$access" = ops ] && [ -n "${AGY_WORKER_OPS_JOB_ID:-}" ] && [ -S "$jobs_dir/$AGY_WORKER_OPS_JOB_ID.sock" ]; then\n'
+    printf '    ops_bind="--bind $jobs_dir/$AGY_WORKER_OPS_JOB_ID.sock /run/agy-ops/job.sock"\n'
     printf 'fi\n'
     printf '#__agy_access_end\n'
     if [ "$PI_WORKSPACE_KIND" != snapshot ]; then

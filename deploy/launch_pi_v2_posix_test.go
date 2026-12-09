@@ -678,6 +678,11 @@ func TestLauncherMountsOpsRowNeedsOpsCeiling(t *testing.T) {
 			env[i] = "AGY_MCP_OPS_ISSUED_FILE=" + filepath.Join(control2, "interlock", "ops-issued")
 		case strings.HasPrefix(kv, "FAKE_BWRAP_LOG="):
 			env[i] = "FAKE_BWRAP_LOG=" + filepath.Join(root, "bwrap-ops.log")
+		case strings.HasPrefix(kv, "FAKE_STAGE="):
+			// Without this the fake bwrap would sed the FIRST fixture's
+			// launch.sh a second time (it is the env's FAKE_STAGE), doubling
+			// every /stage path and failing the cold-start probe.
+			env[i] = "FAKE_STAGE=" + filepath.Join(control2, "stage")
 		}
 	}
 	cmd := exec.Command("sh", "launch-pi.sh")

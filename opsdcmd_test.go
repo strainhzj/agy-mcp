@@ -62,6 +62,11 @@ func TestOpsCallEndToEnd(t *testing.T) {
 		t.Skip("Unix socket tests require AGY_OPSD_TEST_SOCKETS=1 (the pi sandbox blocks socket(2))")
 	}
 	dir := t.TempDir()
+	// The shared host tree carries default ACLs that land group-write on
+	// fresh directories; the daemon refuses a non-private state parent.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	secret := []byte(strings.Repeat("k", 32))
 	cfg := opsd.Config{
 		InstanceID: "instance-a", LedgerDir: filepath.Join(dir, "ledger"), Secret: secret,

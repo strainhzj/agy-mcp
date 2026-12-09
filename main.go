@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/tphakala/agy-mcp/v2/internal/config"
@@ -31,6 +32,18 @@ func main() {
 	// errors.New strings (e.g. proc.ErrUnsupported) or the fmt.Fprintf stderr writes
 	// below, which are surfaced to callers rather than logged.
 	log.SetPrefix("agy-mcp: ")
+
+	// The worker view mounts this same binary under the agy-ops name with no
+	// arguments: dispatch on argv0 so the narrow ops client cannot be coaxed
+	// into any other mode (a bare invocation is a usage error, never a
+	// server). This must run before every other subcommand check.
+	if filepath.Base(os.Args[0]) == "agy-ops" {
+		os.Exit(opsCallMain(os.Args[1:], os.Stdout, os.Stderr))
+	}
+
+	if len(os.Args) >= 2 && os.Args[1] == "ops-call" {
+		os.Exit(opsCallMain(os.Args[2:], os.Stdout, os.Stderr))
+	}
 
 	if len(os.Args) >= 2 && os.Args[1] == "opsd" {
 		os.Exit(opsdMain(os.Args[2:], os.Stdout, os.Stderr))

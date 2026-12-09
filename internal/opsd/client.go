@@ -54,9 +54,19 @@ func (c *Client) post(ctx context.Context, path string, body, out any) error {
 	return nil
 }
 
-// EnsureJob registers an ops job before its supervisor starts.
-func (c *Client) EnsureJob(ctx context.Context, jobID string) error {
-	return c.post(ctx, "/jobs/open", map[string]string{"job_id": jobID}, nil)
+// EnsureJob registers an ops job before its supervisor starts and returns
+// the job's gateway socket path as the daemon announced it. The path is a
+// liveness signal, not an authority: the manager only checks it is present
+// (an ops job whose daemon opened no socket would spawn a worker that can
+// never reach its gateway), and the worker view never sees the host
+// spelling - the launcher binds the job's own socket at a fixed in-namespace
+// path.
+func (c *Client) EnsureJob(ctx context.Context, jobID string) (string, error) {
+	var out struct {
+		Socket string `json:"socket"`
+	}
+	err := c.post(ctx, "/jobs/open", map[string]string{"job_id": jobID}, &out)
+	return out.Socket, err
 }
 
 // TerminalJob closes admission, drains the ledger and returns the persistent

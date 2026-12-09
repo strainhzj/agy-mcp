@@ -20,7 +20,7 @@ All action execution, job terminal transitions, reconciliation, and retirement u
 
 The typed systemd interface allows only `start`, `stop`, `restart`, `try-restart`, and `reload` with a validated unit name. The gateway computes a bounded dependency impact set before the prepared WAL record and before queue submission. The direction table covers the supported dependency relations; timer and trigger chains, `Upholds`, `Requisite`, isolation modes, manager failure actions, and unsafe reverse stop or restart composites are rejected without queue submission. `try-restart` uses a conservative closure and does not prune members based on their current active state.
 
-The result vocabulary is closed. Known success, failure, and skip results are recorded as confirmed outcomes. A canceled stop with an active unit, a lost executor after queue submission, or an unknown result is recorded as `UNRESOLVED`. The fake systemd executor tests cover pre-queue refusal, post-queue loss, conservative closure, trigger unions, and the fail-safe result mapping.
+Above the action-kind rules sits the deployment's unit allowlist (`systemd_units` in the configuration): the gateway issues and executes only units on that list, at issuance and again at execution, and an empty allowlist refuses every unit. A configuration that enables `systemd_path` without an allowlist is refused at startup, and entries naming the gateway's own units or the served instance's units (`agy-mcp*`, `agy-opsd*`) are refused outright - the worker must never be able to manage its own supervision. The result vocabulary is closed. Known success, failure, and skip results are recorded as confirmed outcomes. A canceled stop with an active unit, a lost executor after queue submission, or an unknown result is recorded as `UNRESOLVED`. The fake systemd executor tests cover pre-queue refusal, post-queue loss, conservative closure, trigger unions, and the fail-safe result mapping.
 
 The command adapter requires an absolute `systemctl` path and passes a fixed argument vector. It never invokes a shell. Deployment tests should use the narrow `SystemdExecutor` interface and a fake systemd oracle rather than a production host as a unit-test dependency.
 
@@ -31,6 +31,12 @@ Scripts are deployment-owned registrations. Registration records the canonical p
 A script request names only the registered script. Fixed argv, UID, GID, supplementary groups, `NoNewPrivs`, and empty inheritable, permitted, effective, bounding, and ambient capability sets come from the registration. The helper verifies the identity proof again immediately before execution, establishes a new session and process group, and waits for the child. No caller-supplied shell text or argv is accepted.
 
 The helper uses bounded stdout and stderr capture. Cancellation kills the process group. If the helper cannot establish the required execution-domain proof, it fails closed.
+
+## Worker-side client (agy-ops)
+
+The worker reaches its own gateway through `agy-ops`, the same server binary under a name that dispatches only to the narrow client (`agy-mcp ops-call` is the same code path). Its entire surface is `--action systemd --kind <verb> --unit <unit>` or `--action script --name <name>`; there is no shell, no TTL flag (the ticket lifetime is fixed), and no socket flag: the client dials the fixed `/run/agy-ops/job.sock`, which the worker wrapper binds from exactly this job's own socket. The launcher stages the client and makes the bind only for `access_ceiling: ops` instances; read-only and workspace-write workers never see the binary or any ops socket, and an ops worker whose socket was not opened runs with no bind at all (calls fail at connect). The client sends no job-id echo: issuance is keyed to the socket's bound job id server-side, and a wrong echo is refused.
+
+The control socket (`ctl.sock`) and every other job's socket never enter a worker namespace. Registration, terminal drain, reconciliation and retirement remain control-plane operations.
 
 ## Deployment material
 

@@ -133,7 +133,7 @@ func TestScriptGatewayUsesRegisteredFixedArgvAndAuditsExit(t *testing.T) {
 	if err := ledger.EnsureJob("job-script"); err != nil {
 		t.Fatal(err)
 	}
-	gateway, err := NewGateway(ledger, nil, nil, registry)
+	gateway, err := NewGateway(ledger, nil, nil, registry, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

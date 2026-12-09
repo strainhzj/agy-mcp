@@ -28,7 +28,7 @@ func writeExecutable(t *testing.T, path, body string) {
 // tok is the single byte handed to the worker's fd 3 (the handshake the
 // supervisor releases write and ops workers with); an empty tok means no fd
 // 3 content at all (/dev/null, so the handshake read sees EOF).
-func runWrapperForAccess(t *testing.T, stage, root, access, tok string) (string, error) {
+func runWrapperForAccess(t *testing.T, stage, root, access, tok string, extraEnv ...string) (string, error) {
 	t.Helper()
 	logPath := filepath.Join(t.TempDir(), "bwrap.log")
 	cmd := exec.Command(filepath.Join(stage, "bin", "agy-wrapped"), "-p", "test")
@@ -38,6 +38,7 @@ func runWrapperForAccess(t *testing.T, stage, root, access, tok string) (string,
 		"PI_BWRAP="+filepath.Join(root, "bin", "bwrap"),
 		"AGY_WORKER_ACCESS="+access,
 	)
+	cmd.Env = append(cmd.Env, extraEnv...)
 	var tokFile *os.File
 	var err error
 	if tok == "" {
@@ -252,6 +253,28 @@ func TestLauncherV2WrapperSelectsRootAccess(t *testing.T) {
 	}
 	if !strings.Contains(log, "--ro-bind /snapshot /workspace") {
 		t.Fatalf("read-only wrapper did not select the RO root: %s", log)
+	}
+	// G4 negative control on a non-ops instance: an ops-level job (which the
+	// manager would never resolve here) with a job id still gets NO ops
+	// socket and no agy-ops binary - the stage never carries them.
+	wrapper, err := os.ReadFile(filepath.Join(stage, "bin", "agy-wrapped"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, unwanted := range []string{"/agy/agy-ops", "  $ops_bind \\"} {
+		if strings.Contains(string(wrapper), unwanted) {
+			t.Fatalf("non-ops wrapper carries ops wiring %q: %s", unwanted, wrapper)
+		}
+	}
+	if !strings.Contains(string(wrapper), `ops_bind=""`) || !strings.Contains(string(wrapper), `unset AGY_WORKER_CWD AGY_SESSION_IN AGY_SESSION_OUT AGY_WORKER_OPS_JOB_ID`) {
+		t.Fatalf("wrapper lost the ops_bind guard or the job-id unset: %s", wrapper)
+	}
+	opsLog, err := runWrapperForAccess(t, stage, root, "ops", "G", "AGY_WORKER_OPS_JOB_ID=j1")
+	if err != nil {
+		t.Fatalf("ops wrapper on non-ops instance: %v", err)
+	}
+	if strings.Contains(opsLog, "/run/agy-ops/job.sock") {
+		t.Fatalf("non-ops instance bound an ops socket: %s", opsLog)
 	}
 }
 
@@ -620,6 +643,18 @@ func TestLauncherMountsOpsRowNeedsOpsCeiling(t *testing.T) {
 		t.Fatalf("opsd socket fixture: %v", err)
 	}
 	t.Cleanup(func() { _ = sock.Close() })
+	// A second, real unix socket plays the job's own gateway socket: the
+	// wrapper must bind exactly this one file when the supervisor handed it
+	// the job id, and nothing for other access levels.
+	jobSockDir := filepath.Join(root, "opsd-jobs")
+	if err := os.MkdirAll(jobSockDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	jobSock, err := net.Listen("unix", filepath.Join(jobSockDir, "j1.sock"))
+	if err != nil {
+		t.Fatalf("job socket fixture: %v", err)
+	}
+	t.Cleanup(func() { _ = jobSock.Close() })
 	control2 := filepath.Join(root, "control-ops")
 	state2 := filepath.Join(root, "state-ops")
 	for _, dir := range []string{control2, filepath.Join(root, "served", ".agents")} {
@@ -629,7 +664,10 @@ func TestLauncherMountsOpsRowNeedsOpsCeiling(t *testing.T) {
 	}
 	env := launcherFixtureEnvWithMounts(root, "copy", "ops",
 		"docs:"+docs+":ro:read-only;build:"+build+":rw:workspace-write;opsdir:"+opsdir+":rw:ops")
-	env = append(env, "PI_OPSD_SOCKET="+filepath.Join(sockDir, "ctl.sock"))
+	env = append(env,
+		"PI_OPSD_SOCKET="+filepath.Join(sockDir, "ctl.sock"),
+		"PI_OPSD_JOB_SOCKET_DIR="+jobSockDir,
+	)
 	for i, kv := range env {
 		switch {
 		case strings.HasPrefix(kv, "PI_CONTROL_DIR="):
@@ -655,7 +693,29 @@ func TestLauncherMountsOpsRowNeedsOpsCeiling(t *testing.T) {
 	if !strings.Contains(string(manifest), `"min_access":"ops"`) {
 		t.Fatalf("manifest lost the ops row: %s", manifest)
 	}
-	stage := filepath.Join(control2, "stage")
+	// The ops stage carries the narrow worker client; the wrapper carries
+	// the single-socket bind machinery.
+	if _, err := os.Stat(filepath.Join(control2, "stage", "bin", "agy-ops")); err != nil {
+		t.Fatalf("agy-ops not staged for the ops ceiling: %v", err)
+	}
+	wrapperText, err := os.ReadFile(filepath.Join(control2, "stage", "bin", "agy-wrapped"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"--ro-bind /stage/bin/agy-ops /agy/agy-ops", "  $ops_bind \\", "ops_bind=\"\"", "[ -S \"/run/agy-ops/jobs/$AGY_WORKER_OPS_JOB_ID.sock\" ]"} {
+		if !strings.Contains(string(wrapperText), want) {
+			t.Fatalf("ops wrapper missing %q", want)
+		}
+	}
+	opsCeilingAccessAtRuntime(t, filepath.Join(control2, "stage"), root, docs, build, opsdir, filepath.Join(jobSockDir, "j1.sock"))
+}
+
+// opsCeilingAccessAtRuntime pins what each access level may receive on an
+// ops-ceiling instance: full mounts for ops (plus its own gateway socket at
+// the fixed path when the job id is present), no ops mount or socket for
+// workspace-write, and ro mounts only for read-only.
+func opsCeilingAccessAtRuntime(t *testing.T, stage, root, docs, build, opsdir, jobSock string) {
+	t.Helper()
 	opsLog, err := runWrapperForAccess(t, stage, root, "ops", "G")
 	if err != nil {
 		t.Fatalf("ops wrapper run: %v", err)
@@ -665,12 +725,17 @@ func TestLauncherMountsOpsRowNeedsOpsCeiling(t *testing.T) {
 			t.Fatalf("ops wrapper missing %s: %s", want, opsLog)
 		}
 	}
-	rwLog, err := runWrapperForAccess(t, stage, root, "workspace-write", "G")
+	rwLog, err := runWrapperForAccess(t, stage, root, "workspace-write", "G", "AGY_WORKER_OPS_JOB_ID=j1")
 	if err != nil {
 		t.Fatalf("workspace-write wrapper run: %v", err)
 	}
 	if strings.Contains(rwLog, "/mounts/opsdir") {
 		t.Fatalf("workspace-write wrapper leaked the ops mount: %s", rwLog)
+	}
+	// Even with the job id handed over, a non-ops access level binds no
+	// socket: the wrapper's guard keys the bind to the resolved access.
+	if strings.Contains(rwLog, "/run/agy-ops/job.sock") {
+		t.Fatalf("workspace-write worker bound an ops socket: %s", rwLog)
 	}
 	roLog, err := runWrapperForAccess(t, stage, root, "read-only", "")
 	if err != nil {
@@ -678,6 +743,24 @@ func TestLauncherMountsOpsRowNeedsOpsCeiling(t *testing.T) {
 	}
 	if strings.Contains(roLog, "/mounts/build") || strings.Contains(roLog, "/mounts/opsdir") {
 		t.Fatalf("read-only wrapper leaked rw mounts: %s", roLog)
+	}
+	// The ops job with its id binds exactly its own socket, at the fixed
+	// in-namespace path the narrow client dials.
+	opsJobLog, err := runWrapperForAccess(t, stage, root, "ops", "G", "AGY_WORKER_OPS_JOB_ID=j1")
+	if err != nil {
+		t.Fatalf("ops wrapper run with job id: %v", err)
+	}
+	if !strings.Contains(opsJobLog, "--bind "+jobSock+" /run/agy-ops/job.sock") {
+		t.Fatalf("ops wrapper did not bind its own job socket: %s", opsJobLog)
+	}
+	// Without a socket that exists the bind is skipped: fail-safe, no
+	// socket, agy-ops calls fail at connect.
+	opsNoSockLog, err := runWrapperForAccess(t, stage, root, "ops", "G", "AGY_WORKER_OPS_JOB_ID=missing")
+	if err != nil {
+		t.Fatalf("ops wrapper run with unknown job id: %v", err)
+	}
+	if strings.Contains(opsNoSockLog, "/run/agy-ops/job.sock") {
+		t.Fatalf("unknown job id bound a socket: %s", opsNoSockLog)
 	}
 }
 

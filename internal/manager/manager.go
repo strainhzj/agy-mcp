@@ -1097,12 +1097,20 @@ func (m *Manager) StartJob(req StartRequest) (Job, error) {
 	// can start. A refused registration leaves no job directory behind.
 	if req.opsdSocket != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		err := opsd.NewClient(req.opsdSocket).EnsureJob(ctx, id)
+		socket, ensureErr := opsd.NewClient(req.opsdSocket).EnsureJob(ctx, id)
 		cancel()
-		if err != nil {
+		if ensureErr != nil {
 			_ = m.store.Remove(id)
 			m.releaseKey(key)
-			return Job{}, fmt.Errorf("register ops job: %w", err)
+			return Job{}, fmt.Errorf("register ops job: %w", ensureErr)
+		}
+		if socket == "" {
+			// The daemon opened the job but announced no gateway socket: the
+			// worker's execution chain would be dead on arrival. Refuse the
+			// job rather than admit one that cannot reach its gateway.
+			_ = m.store.Remove(id)
+			m.releaseKey(key)
+			return Job{}, fmt.Errorf("register ops job: daemon returned no job socket")
 		}
 	}
 

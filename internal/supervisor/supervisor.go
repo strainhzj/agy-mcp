@@ -200,6 +200,25 @@ func closed(ch <-chan struct{}) bool {
 	}
 }
 
+// safeWorkerJobID guards the one job-id value handed to the generated
+// wrapper for the ops socket bind. Ids come from the job store and are
+// already restricted, but this supervisor may be reading a meta.json some
+// other build wrote, so the value is re-checked before it reaches the
+// wrapper's shell (the bind target is built from it).
+func safeWorkerJobID(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '.', r == '-', r == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // resolveExitCode applies the supervisor's termination overrides to the raw exit
 // code derived from agy's wait status. A supervisor-initiated termination keeps
 // its own meaning even when it escalated to SIGKILL: agy that ignores SIGTERM and
@@ -393,6 +412,13 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 		// Wrapper-only consumer: it selects the root RO/RW bind and unsets
 		// this variable before agy execs.
 		cmd.Env = append(cmd.Env, "AGY_WORKER_ACCESS="+m.Access)
+	}
+	if protectedJob && m.OpsdSocket != "" && m.Access == string(policy.AccessOps) && safeWorkerJobID(m.ID) {
+		// Wrapper-only consumer: the generated wrapper binds the job's own
+		// gateway socket from it and unsets it before agy execs. The narrow
+		// agy-ops client needs no job id at all: its fixed socket is already
+		// job-bound, and no other job's socket exists in the worker view.
+		cmd.Env = append(cmd.Env, "AGY_WORKER_OPS_JOB_ID="+m.ID)
 	}
 	if workerCwdMissing {
 		// Appended after the sanitizer on purpose: the worker-view cwd is the one

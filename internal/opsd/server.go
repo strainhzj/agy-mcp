@@ -28,8 +28,13 @@ type Config struct {
 	OpsIssuedMarker string
 	// AccessCeiling must be "ops". RO/RW deployments must not construct this
 	// gateway or expose any ops socket.
-	AccessCeiling    string
-	SystemdPath      string
+	AccessCeiling string
+	SystemdPath   string
+	// SystemdUnits is the deployment's unit allowlist; the systemd domain is
+	// fail-closed without it (NewServer refuses a systemd_path with no
+	// allowlist, because worker self-service issuance must never default to
+	// allow-everything).
+	SystemdUnits     []string
 	SystemdGraph     UnitGraph
 	Systemd          SystemdExecutor
 	ScriptRoot       string
@@ -96,6 +101,10 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	if cfg.Systemd == nil && cfg.SystemdPath != "" {
+		if len(cfg.SystemdUnits) == 0 {
+			_ = ledger.Close()
+			return nil, fmt.Errorf("the systemd execution domain requires a non-empty systemd unit allowlist; worker-reachable issuance must never default to allow-everything")
+		}
 		if cfg.SystemdGraph == nil {
 			cfg.SystemdGraph = CommandSystemd{Path: cfg.SystemdPath}
 		}
@@ -115,7 +124,7 @@ func NewServer(cfg Config) (*Server, error) {
 			return nil, err
 		}
 	}
-	gateway, err := NewGateway(ledger, cfg.SystemdGraph, cfg.Systemd, scripts)
+	gateway, err := NewGateway(ledger, cfg.SystemdGraph, cfg.Systemd, scripts, cfg.SystemdUnits)
 	if err != nil {
 		ledger.Close()
 		return nil, err
@@ -274,7 +283,12 @@ func (s *Server) jobHandler(jobID string) http.Handler {
 			writeError(w, err)
 			return
 		}
-		if in.JobID != jobID || in.TTL <= 0 ||
+		// The body's job id is a client echo, not an authority: issuance is
+		// keyed to the socket's bound job id regardless of what the body
+		// says. The worker-side client therefore sends no echo at all (it
+		// learns nothing but the fixed socket path), while a WRONG echo is
+		// still refused so a confused client cannot cross sockets.
+		if (in.JobID != "" && in.JobID != jobID) || in.TTL <= 0 ||
 			(in.Kind != "" && in.Script != "") ||
 			(in.Action != "" && (in.Kind != "" || in.Script != "")) {
 			writeError(w, ErrInvalidTicket)

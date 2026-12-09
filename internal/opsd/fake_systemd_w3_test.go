@@ -23,7 +23,7 @@ func TestFakeSystemdPreQueueFailureCancelsPreparedAction(t *testing.T) {
 	if err := ledger.EnsureJob("job-a"); err != nil {
 		t.Fatal(err)
 	}
-	gateway, err := NewGateway(ledger, StaticUnitGraph{"a.service": {Name: "a.service"}}, errorSystemd{}, nil)
+	gateway, err := NewGateway(ledger, StaticUnitGraph{"a.service": {Name: "a.service"}}, errorSystemd{}, nil, []string{"a.service"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func TestFakeSystemdPostQueueLossIsUnresolved(t *testing.T) {
 	if err := ledger.EnsureJob("job-a"); err != nil {
 		t.Fatal(err)
 	}
-	gateway, err := NewGateway(ledger, StaticUnitGraph{"a.service": {Name: "a.service"}}, errorSystemd{queue: true}, nil)
+	gateway, err := NewGateway(ledger, StaticUnitGraph{"a.service": {Name: "a.service"}}, errorSystemd{queue: true}, nil, []string{"a.service"})
 	if err != nil {
 		t.Fatal(err)
 	}

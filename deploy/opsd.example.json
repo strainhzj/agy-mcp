@@ -1,0 +1,26 @@
+{
+  "instance_id": "pi-review-w1",
+  "ledger_dir": "/srv/workspaces/agy-mcp/run/pi-review/opsd/ledger",
+  "secret_file": "/srv/workspaces/agy-mcp/run/pi-review/opsd-secret",
+  "control_socket": "/srv/workspaces/agy-mcp/run/pi-review/opsd/ctl.sock",
+  "job_socket_dir": "/srv/workspaces/agy-mcp/run/pi-review/opsd/jobs",
+  "history_dir": "/srv/workspaces/agy-mcp/run/pi-review/opsd/history",
+  "domain_cgroup": "/sys/fs/cgroup/jobs",
+  "ops_issued_marker": "/srv/workspaces/agy-mcp/run/pi-review/control/interlock/ops-issued",
+  "systemd_path": "/usr/bin/systemctl",
+  "systemd_units": [
+    "demo-app.service",
+    "demo-worker@.service"
+  ],
+  "script_root": "/srv/workspaces/agy-mcp/run/pi-review/opsd/scripts",
+  "scripts": [
+    {
+      "name": "deploy-demo",
+      "path": "/srv/workspaces/agy-mcp/run/pi-review/opsd/scripts/deploy-demo",
+      "argv": [],
+      "uid": 1000,
+      "gid": 1000,
+      "no_new_privs": true
+    }
+  ]
+}

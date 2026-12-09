@@ -168,3 +168,27 @@ func TestSocketRejectsForeignJobCompletion(t *testing.T) {
 		t.Fatal("request to missing socket succeeded")
 	}
 }
+
+// TestSocketIssueAcceptsEmptyJobIDEcho pins the worker-client contract: the
+// body's job id is an echo, not an authority (issuance is keyed to the
+// socket's bound job id), so the narrow client sends no echo at all. A
+// WRONG echo is still refused so a confused client cannot cross sockets.
+func TestSocketIssueAcceptsEmptyJobIDEcho(t *testing.T) {
+	_, control, _, ctl, _ := startTestServer(t)
+	var opened struct {
+		Socket string `json:"socket"`
+	}
+	if code, err := postJSON(t, ctl, control, "/jobs/open", map[string]string{"job_id": "job-1"}, &opened); err != nil || code != 200 {
+		t.Fatalf("open job = %d (%v)", code, err)
+	}
+	worker := unixClient(opened.Socket)
+	var issued struct {
+		Ticket string `json:"ticket"`
+	}
+	if code, err := postJSON(t, worker, opened.Socket, "/issue", map[string]any{"ttl_seconds": 60}, &issued); err != nil || code != 200 || issued.Ticket == "" {
+		t.Fatalf("issue without echo = %d, ticket %q (%v)", code, issued.Ticket, err)
+	}
+	if code, err := postJSON(t, worker, opened.Socket, "/issue", map[string]any{"job_id": "job-OTHER", "ttl_seconds": 60}, nil); err != nil || code == 200 {
+		t.Fatalf("issue with foreign echo = %d (%v), want refusal", code, err)
+	}
+}

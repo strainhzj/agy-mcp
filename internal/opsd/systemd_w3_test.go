@@ -135,7 +135,7 @@ func TestGatewayRejectsBeforeExecutorAndBindsSocketJob(t *testing.T) {
 	gateway, err := NewGateway(ledger, StaticUnitGraph{
 		"a.service": {Name: "a.service", RequiredBy: []string{"b.service"}},
 		"b.service": {Name: "b.service"},
-	}, executor, nil)
+	}, executor, nil, []string{"a.service"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestGatewayKnownFailureIsAuditedAndUnresolvedLocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	executor := &countingSystemd{result: SystemdExecution{Result: JobResultAssert, Unit: UnitInfo{ActiveState: "inactive"}, QueueSubmitted: true, Evidence: "assert failed"}}
-	gateway, err := NewGateway(ledger, StaticUnitGraph{"a.service": {Name: "a.service"}}, executor, nil)
+	gateway, err := NewGateway(ledger, StaticUnitGraph{"a.service": {Name: "a.service"}}, executor, nil, []string{"a.service"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -16,9 +16,11 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -117,6 +119,9 @@ func oracleGateway(t *testing.T, systemdPath string) (*Gateway, UnitGraph) {
 		OpsIssuedMarker: marker,
 		AccessCeiling:   "ops",
 		SystemdPath:     systemdPath,
+		// The allowlist is every fixture unit: the oracle exercises the whole
+		// agy-oracle-* set it installs itself, and nothing outside it.
+		SystemdUnits: oracleFixtureUnitNames(),
 		// The oracle drives the gateway directly and owns no worker cgroup;
 		// both domains are empty by construction.
 		DomainEmpty:    func() (bool, error) { return true, nil },
@@ -150,13 +155,8 @@ func oracleExecute(t *testing.T, g *Gateway, jobID string, action SystemdAction)
 	return result
 }
 
-func TestW3RealSystemdOracle(t *testing.T) {
-	systemctl := oracleSystemctl(t)
-	_ = systemctl
-	systemctlPath := oracleSystemctl(t)
-	gateway, graph := oracleGateway(t, systemctlPath)
-
-	oracleWriteUnits(t, map[string]string{
+func oracleFixtureUnits() map[string]string {
+	return map[string]string{
 		"agy-oracle-base.service":       oracleUnit("base", ""),
 		"agy-oracle-cond.service":       oracleUnit("cond", "ConditionPathExists=/nonexistent-agy-oracle"),
 		"agy-oracle-fail.service":       strings.Replace(oracleBaseUnit, "ExecStart=/bin/true", "ExecStart=/bin/false", 1),
@@ -179,7 +179,24 @@ func TestW3RealSystemdOracle(t *testing.T) {
 		"agy-oracle-conf2.service":      oracleUnit("conf2", ""),
 		"agy-oracle-onsuccess.service":  oracleUnit("onsuccess", "OnSuccess=agy-oracle-success.service"),
 		"agy-oracle-success.service":    oracleUnit("success", ""),
-	})
+	}
+}
+
+// oracleFixtureUnitNames is the systemd unit allowlist for the oracle's
+// gateway: exactly the fixture units it installs, nothing else.
+func oracleFixtureUnitNames() []string {
+	units := slices.Collect(maps.Keys(oracleFixtureUnits()))
+	slices.Sort(units)
+	return units
+}
+
+func TestW3RealSystemdOracle(t *testing.T) {
+	systemctl := oracleSystemctl(t)
+	_ = systemctl
+	systemctlPath := oracleSystemctl(t)
+	gateway, graph := oracleGateway(t, systemctlPath)
+
+	oracleWriteUnits(t, oracleFixtureUnits())
 	oracleRun(t, "reset-failed", "agy-oracle-*")
 
 	// Dump the loaded property state of every fixture: this is the measured

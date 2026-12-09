@@ -25,7 +25,7 @@ import (
 //
 // The second result is the fake wrapper's release marker (released/refused),
 // the third the cgroup stand-in root.
-func rawSpawnFixture(t *testing.T, hooksDigest string) (jobDir, marker, cgRoot string) {
+func rawSpawnFixture(t *testing.T, hooksDigest, access, opsdSocket string) (jobDir, marker, cgRoot string) {
 	t.Helper()
 	cgRoot = filepath.Join(t.TempDir(), "cgroup")
 	origCg := cgroupForJob
@@ -68,7 +68,7 @@ func rawSpawnFixture(t *testing.T, hooksDigest string) (jobDir, marker, cgRoot s
 	script := "#!/bin/sh\n" +
 		"tok=$(dd bs=1 count=1 <&3 2>/dev/null) || true\n" +
 		"if [ \"$tok\" != G ]; then echo refused > \"" + marker + "\"; exit 125; fi\n" +
-		"echo released > \"" + marker + "\"\n" +
+		"echo \"released ${AGY_WORKER_OPS_JOB_ID:-none}\" > \"" + marker + "\"\n" +
 		"echo '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"ok\"}}'\n" +
 		"exit 0\n"
 	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
@@ -85,7 +85,7 @@ func rawSpawnFixture(t *testing.T, hooksDigest string) (jobDir, marker, cgRoot s
 	}
 	writeMeta(t, jobDir, jobstore.Meta{
 		ID: "j", AgyPath: wrapper, Args: []string{"-p", "x"}, StartedAt: time.Now(),
-		Access: "workspace-write", Cwd: root, HooksSHA256: hooksDigest,
+		Access: access, OpsdSocket: opsdSocket, Cwd: root, HooksSHA256: hooksDigest,
 	})
 	return jobDir, marker, cgRoot
 }
@@ -107,13 +107,13 @@ func markerText(t *testing.T, path string) string {
 // Breaking the handshake release ordering, the audit phases or the cleanup
 // turns this red.
 func TestRawSpawnChainReleasesAndCleansUp(t *testing.T) {
-	jobDir, marker, cgRoot := rawSpawnFixture(t, "")
+	jobDir, marker, cgRoot := rawSpawnFixture(t, "", "workspace-write", "")
 
 	if err := Run(jobDir); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if got := markerText(t, marker); got != "released" {
-		t.Fatalf("worker marker = %q, want released", got)
+	if got := markerText(t, marker); got != "released none" {
+		t.Fatalf("worker marker = %q, want \"released none\" (no ops id on a write job)", got)
 	}
 	code, err := os.ReadFile(jobstore.ExitCodePath(jobDir))
 	if err != nil || string(code) != "0" {
@@ -142,7 +142,7 @@ func TestRawSpawnChainReleasesAndCleansUp(t *testing.T) {
 // closes with the refused phase, and the group stand-in is still removed
 // (no residue).
 func TestRawSpawnChainRefusesWithoutRelease(t *testing.T) {
-	jobDir, marker, cgRoot := rawSpawnFixture(t, "stale-digest")
+	jobDir, marker, cgRoot := rawSpawnFixture(t, "stale-digest", "workspace-write", "")
 
 	if err := Run(jobDir); err == nil {
 		t.Fatal("Run succeeded past a pre-release refusal")
@@ -169,4 +169,40 @@ func TestRawSpawnChainRefusesWithoutRelease(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(cgRoot, "job-j")); !os.IsNotExist(err) {
 		t.Fatalf("cgroup stand-in survived the refusal (stat err %v)", err)
 	}
+}
+
+// TestRawSpawnPassesOpsJobIDOnlyToOpsJobs pins the G4 wiring: a protected
+// ops job with a gateway socket hands its job id to the generated wrapper
+// (which binds the job's own socket from it and unsets the variable), a
+// write job with the same socket configured does not, and a job id that is
+// not a safe worker spelling is dropped rather than reaching the wrapper.
+func TestRawSpawnPassesOpsJobIDOnlyToOpsJobs(t *testing.T) {
+	t.Run("ops job carries the id", func(t *testing.T) {
+		jobDir, marker, _ := rawSpawnFixture(t, "", "ops", "/run/agy-ops/ctl.sock")
+		if err := Run(jobDir); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if got := markerText(t, marker); got != "released j" {
+			t.Fatalf("worker marker = %q, want \"released j\"", got)
+		}
+	})
+	t.Run("write job carries none", func(t *testing.T) {
+		jobDir, marker, _ := rawSpawnFixture(t, "", "workspace-write", "/run/agy-ops/ctl.sock")
+		if err := Run(jobDir); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if got := markerText(t, marker); got != "released none" {
+			t.Fatalf("worker marker = %q, want \"released none\"", got)
+		}
+	})
+	t.Run("unsafe ids never reach the wrapper", func(t *testing.T) {
+		for _, tc := range []struct {
+			id   string
+			want bool
+		}{{"j", true}, {"job-1.2_3", true}, {"", false}, {"../escape", false}, {"white space", false}, {"A_UPPER", false}, {strings.Repeat("j", 65), false}} {
+			if got := safeWorkerJobID(tc.id); got != tc.want {
+				t.Fatalf("safeWorkerJobID(%q) = %v, want %v", tc.id, got, tc.want)
+			}
+		}
+	})
 }

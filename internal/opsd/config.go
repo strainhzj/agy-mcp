@@ -7,22 +7,36 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 )
+
+// forbiddenSystemdUnitPrefixes are the unit-name prefixes a deployment must
+// never place on the worker-reachable allowlist: the operations gateway's own
+// units and the served agy-mcp instance's units. Stopping or restarting them
+// from inside a job would let the worker take down its own supervision and
+// the interlock authority.
+var forbiddenSystemdUnitPrefixes = []string{"agy-mcp", "agy-opsd"}
 
 // FileConfig is the deployment-owned opsd configuration. Secrets are read
 // from a file, never embedded in JSON.
 type FileConfig struct {
-	InstanceID      string       `json:"instance_id"`
-	LedgerDir       string       `json:"ledger_dir"`
-	SecretFile      string       `json:"secret_file"`
-	ControlSocket   string       `json:"control_socket"`
-	JobSocketDir    string       `json:"job_socket_dir"`
-	HistoryDir      string       `json:"history_dir"`
-	DomainCgroup    string       `json:"domain_cgroup"`
-	OpsIssuedMarker string       `json:"ops_issued_marker"`
-	SystemdPath     string       `json:"systemd_path,omitempty"`
-	ScriptRoot      string       `json:"script_root,omitempty"`
-	ScriptSpecs     []ScriptSpec `json:"scripts,omitempty"`
+	InstanceID      string `json:"instance_id"`
+	LedgerDir       string `json:"ledger_dir"`
+	SecretFile      string `json:"secret_file"`
+	ControlSocket   string `json:"control_socket"`
+	JobSocketDir    string `json:"job_socket_dir"`
+	HistoryDir      string `json:"history_dir"`
+	DomainCgroup    string `json:"domain_cgroup"`
+	OpsIssuedMarker string `json:"ops_issued_marker"`
+	SystemdPath     string `json:"systemd_path,omitempty"`
+	// SystemdUnits is the deployment-configured unit allowlist for the
+	// systemd execution domain (worker-self-service ticket issuance makes it
+	// the authority boundary, so it is mandatory and closed): the gateway
+	// issues and executes only units on this list, and the list itself must
+	// never name this daemon's or the control plane's own units.
+	SystemdUnits []string     `json:"systemd_units,omitempty"`
+	ScriptRoot   string       `json:"script_root,omitempty"`
+	ScriptSpecs  []ScriptSpec `json:"scripts,omitempty"`
 }
 
 // LoadFileConfig strictly decodes an opsd config, including nested duplicate
@@ -52,6 +66,31 @@ func LoadFileConfig(path string) (FileConfig, error) {
 	for name, value := range map[string]string{"systemd_path": cfg.SystemdPath, "script_root": cfg.ScriptRoot} {
 		if value != "" && !filepath.IsAbs(value) {
 			return cfg, fmt.Errorf("%s must be absolute", name)
+		}
+	}
+	// The unit allowlist is the systemd domain's authority boundary under
+	// worker self-service issuance: it must be explicit (never an implicit
+	// allow-everything), every entry must be a real unit name, and the
+	// control plane's and this daemon's own units must never be on it (a
+	// worker that could stop or restart its own gateway or the served
+	// instance would hold the interlock hostage).
+	if cfg.SystemdPath == "" && len(cfg.SystemdUnits) != 0 {
+		return cfg, fmt.Errorf("systemd_units requires systemd_path; a unit allowlist without an executor is contradictory")
+	}
+	seen := map[string]bool{}
+	for _, unit := range cfg.SystemdUnits {
+		if !safeUnitName(unit) {
+			return cfg, fmt.Errorf("systemd_units entry %q is not a valid unit name", unit)
+		}
+		if seen[unit] {
+			return cfg, fmt.Errorf("systemd_units entry %q is duplicated", unit)
+		}
+		seen[unit] = true
+		lower := strings.ToLower(unit)
+		for _, forbidden := range forbiddenSystemdUnitPrefixes {
+			if strings.HasPrefix(lower, forbidden) {
+				return cfg, fmt.Errorf("systemd_units entry %q matches forbidden prefix %q; the gateway and the served instance must never be worker-manageable", unit, forbidden)
+			}
 		}
 	}
 	info, err := os.Stat(cfg.SecretFile)

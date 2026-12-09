@@ -238,6 +238,13 @@ if [ "$PI_WORKSPACE_KIND" != snapshot ]; then
         : "${PI_OPSD_SOCKET:?set PI_OPSD_SOCKET for an ops-capable instance}"
         case "$PI_OPSD_SOCKET" in /*) ;; *) die "PI_OPSD_SOCKET must be absolute" ;; esac
         [ -S "$PI_OPSD_SOCKET" ] || die "opsd socket $PI_OPSD_SOCKET does not exist or is not a socket"
+        # The per-job gateway sockets: bound into the outer namespace at a
+        # fixed private path, from where each worker's wrapper binds exactly
+        # its own job's socket. ctl.sock never reaches any worker namespace;
+        # the jobs directory reaches only the outer (control-plane) view.
+        : "${PI_OPSD_JOB_SOCKET_DIR:?set PI_OPSD_JOB_SOCKET_DIR for an ops-capable instance}"
+        case "$PI_OPSD_JOB_SOCKET_DIR" in /*) ;; *) die "PI_OPSD_JOB_SOCKET_DIR must be absolute" ;; esac
+        [ -d "$PI_OPSD_JOB_SOCKET_DIR" ] || die "opsd job socket dir $PI_OPSD_JOB_SOCKET_DIR does not exist"
     fi
 fi
 
@@ -746,6 +753,15 @@ cp "$PI_AGY_BIN" "$stage/bin/agy-real"
 chmod 555 "$stage/bin/agy-real"
 cp "$PI_AGY_MCP_BIN" "$stage/bin/agy-mcp"
 chmod 555 "$stage/bin/agy-mcp"
+if [ "$PI_ACCESS_CEILING" = ops ]; then
+    # The worker-side narrow ops client is this same binary under a name
+    # that dispatches to ops-call only (argv0 dispatch in main.go). It is
+    # staged and bound into the worker view only for ops-ceiling instances;
+    # RO/RW workers never see it, and it can reach only the fixed job socket
+    # path the wrapper binds for its own job.
+    cp "$PI_AGY_MCP_BIN" "$stage/bin/agy-ops"
+    chmod 555 "$stage/bin/agy-ops"
+fi
 
 # agy-wrapped: the supervisor execs whatever AGY_MCP_AGY_PATH names, so this
 # wrapper is how the worker gets its own namespace without touching the
@@ -802,6 +818,18 @@ chmod 555 "$stage/bin/agy-mcp"
     printf 'root_flag="--ro-bind"\n'
     printf 'if [ "$access" = workspace-write ] || [ "$access" = ops ]; then root_flag="--bind"; fi\n'
     printf 'mount_args=""\n'
+    # The ops gateway socket of THIS job, bound only when the resolved access
+    # is ops and the supervisor recorded this job's id. The variable stays
+    # empty for every other access level (and when the daemon has not opened
+    # the socket): the worker then runs with no ops socket at all, and
+    # agy-ops calls fail at connect. The id is consumed by the wrapper and
+    # unset before agy execs; the fixed /run/agy-ops/job.sock target is what
+    # the narrow client dials, so no host path or other job's socket ever
+    # exists in the worker view.
+    printf 'ops_bind=""\n'
+    printf 'if [ "$access" = ops ] && [ -n "${AGY_WORKER_OPS_JOB_ID:-}" ] && [ -S "/run/agy-ops/jobs/$AGY_WORKER_OPS_JOB_ID.sock" ]; then\n'
+    printf '    ops_bind="--bind /run/agy-ops/jobs/$AGY_WORKER_OPS_JOB_ID.sock /run/agy-ops/job.sock"\n'
+    printf 'fi\n'
     printf '#__agy_access_end\n'
     if [ "$PI_WORKSPACE_KIND" != snapshot ]; then
         # Per-mount bind blocks: each mount is baked with the min rank its
@@ -918,6 +946,15 @@ chmod 555 "$stage/bin/agy-mcp"
         printf '  --size %s --tmpfs /home/worker/.gemini \\\n' "$PI_GEMINI_TMPFS_BYTES"
     fi
     printf '  --ro-bind /stage/bin/agy-real /agy/agy \\\n'
+    if [ "$PI_ACCESS_CEILING" = ops ]; then
+        # The narrow worker-side ops client and this job's own gateway
+        # socket. Both lines are generation-time conditional on the ops
+        # ceiling: RO/RW wrappers carry neither, and $ops_bind stays empty
+        # at runtime for every non-ops access level (set -f makes the empty
+        # unquoted expansion zero words).
+        printf '  --ro-bind /stage/bin/agy-ops /agy/agy-ops \\\n'
+        printf '  $ops_bind \\\n'
+    fi
     printf '  -- \\\n'
     if [ -n "$PI_AGY_CONFIG_DIR" ]; then
         # Seed the fresh .gemini from the read-only staged copy, then exec
@@ -938,9 +975,9 @@ chmod 555 "$stage/bin/agy-mcp"
         # the worker's environment (the capture code stashes the outbox path
         # in a shell variable first). Both stages also apply in the
         # no-identity branch below.
-        printf '  /bin/sh -c '\''unset AGY_WORKER_ACCESS; cd "${AGY_WORKER_CWD:-/workspace}" 2>/dev/null || true; cp -a /seed/. /home/worker/.gemini/ 2>/dev/null || true; if [ -n "${AGY_SESSION_IN:-}" ] && [ -d "$AGY_SESSION_IN" ]; then cp -a "$AGY_SESSION_IN/." /home/worker/.gemini/ 2>/dev/null || true; fi; if [ -z "${AGY_SESSION_OUT:-}" ]; then unset AGY_WORKER_CWD AGY_SESSION_IN AGY_SESSION_OUT; exec /agy/agy "$@"; fi; SESSION_OUT_DIR=$AGY_SESSION_OUT; unset AGY_WORKER_CWD AGY_SESSION_IN AGY_SESSION_OUT; /agy/agy "$@"; rc=$?; mkdir -p "$SESSION_OUT_DIR/antigravity-cli/cache" 2>/dev/null; for d in brain conversations implicit; do cp -a "/home/worker/.gemini/antigravity-cli/$d" "$SESSION_OUT_DIR/antigravity-cli/" 2>/dev/null; done; cp -a "/home/worker/.gemini/antigravity-cli/jetbox_summaries_proto.pb" "$SESSION_OUT_DIR/antigravity-cli/jetbox_summaries_proto.pb" 2>/dev/null; cp -a "/home/worker/.gemini/antigravity-cli/cache/last_conversations.json" "$SESSION_OUT_DIR/antigravity-cli/cache/last_conversations.json" 2>/dev/null; exit $rc'\'' agy "$@"\n'
+        printf '  /bin/sh -c '\''unset AGY_WORKER_ACCESS; cd "${AGY_WORKER_CWD:-/workspace}" 2>/dev/null || true; cp -a /seed/. /home/worker/.gemini/ 2>/dev/null || true; if [ -n "${AGY_SESSION_IN:-}" ] && [ -d "$AGY_SESSION_IN" ]; then cp -a "$AGY_SESSION_IN/." /home/worker/.gemini/ 2>/dev/null || true; fi; if [ -z "${AGY_SESSION_OUT:-}" ]; then unset AGY_WORKER_CWD AGY_SESSION_IN AGY_SESSION_OUT AGY_WORKER_OPS_JOB_ID; exec /agy/agy "$@"; fi; SESSION_OUT_DIR=$AGY_SESSION_OUT; unset AGY_WORKER_CWD AGY_SESSION_IN AGY_SESSION_OUT AGY_WORKER_OPS_JOB_ID; /agy/agy "$@"; rc=$?; mkdir -p "$SESSION_OUT_DIR/antigravity-cli/cache" 2>/dev/null; for d in brain conversations implicit; do cp -a "/home/worker/.gemini/antigravity-cli/$d" "$SESSION_OUT_DIR/antigravity-cli/" 2>/dev/null; done; cp -a "/home/worker/.gemini/antigravity-cli/jetbox_summaries_proto.pb" "$SESSION_OUT_DIR/antigravity-cli/jetbox_summaries_proto.pb" 2>/dev/null; cp -a "/home/worker/.gemini/antigravity-cli/cache/last_conversations.json" "$SESSION_OUT_DIR/antigravity-cli/cache/last_conversations.json" 2>/dev/null; exit $rc'\'' agy "$@"\n'
     else
-        printf '  /bin/sh -c '\''unset AGY_WORKER_ACCESS; cd "${AGY_WORKER_CWD:-/workspace}" 2>/dev/null || true; unset AGY_WORKER_CWD AGY_SESSION_IN AGY_SESSION_OUT; exec /agy/agy "$@"'\'' agy "$@"\n'
+        printf '  /bin/sh -c '\''unset AGY_WORKER_ACCESS; cd "${AGY_WORKER_CWD:-/workspace}" 2>/dev/null || true; unset AGY_WORKER_CWD AGY_SESSION_IN AGY_SESSION_OUT AGY_WORKER_OPS_JOB_ID; exec /agy/agy "$@"'\'' agy "$@"\n'
     fi
 } > "$stage/bin/agy-wrapped"
 chmod 555 "$stage/bin/agy-wrapped"
@@ -1126,10 +1163,15 @@ if [ "$PI_WORKSPACE_KIND" != snapshot ]; then
     fi
 fi
 OPSD_BIND=""
+OPSD_JOBS_BIND=""
 if [ "$PI_ACCESS_CEILING" = ops ]; then
     # The outer namespace's /run is a private tmpfs, so the daemon socket is
-    # bound by its host path at the same in-namespace location.
+    # bound by its host path at the same in-namespace location. The per-job
+    # sockets directory is bound at the matching private path: workers reach
+    # their own socket only through the wrapper's single-socket bind, and
+    # the control socket stays reachable from the control plane alone.
     OPSD_BIND="--bind $PI_OPSD_SOCKET /run/agy-ops/ctl.sock"
+    OPSD_JOBS_BIND="--bind $PI_OPSD_JOB_SOCKET_DIR /run/agy-ops/jobs"
 fi
 
 # The snapshot is bound at the neutral path the project manifest names as
@@ -1168,6 +1210,7 @@ exec "$PI_BWRAP" \
     $INTERLOCK_BIND \
     $CGROUP_SELF_BIND \
     $OPSD_BIND \
+    $OPSD_JOBS_BIND \
     $MOUNT_OUTER_BINDS \
     --die-with-parent \
     --new-session \

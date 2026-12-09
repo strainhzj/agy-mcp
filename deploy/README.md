@@ -378,7 +378,15 @@ the W0-6c rollback oracle. `REPO`, `W1_ROOT`, `W1_UNIT` and `W1_OPS_UNIT` can
 point the script at an isolated fixture.
 
 The W1 minimal `agy-opsd` runs separately with an owner-only JSON config. Its
-ctl socket is mounted only into the control plane for ops-capable instances.
-W3 adds the systemd action whitelist and script execution domain. See
-[docs/ops-gateway.md](../docs/ops-gateway.md) for the ticket, WAL, socket, and
-script registration contract.
+ctl socket is mounted only into the control plane for ops-capable instances;
+the per-job sockets directory (`PI_OPSD_JOB_SOCKET_DIR`) is mounted beside it,
+and each ops worker's wrapper binds exactly its own job's socket at the fixed
+`/run/agy-ops/job.sock`, next to the staged narrow client `agy-ops` (this
+binary dispatched to its worker client only). Read-only and workspace-write
+workers never see the client or any ops socket. The systemd execution domain
+is fail-closed without an explicit `systemd_units` allowlist in the opsd
+configuration (see `deploy/opsd.example.json`): the gateway issues and
+executes only allowlisted units and refuses entries naming its own units or
+the served instance's units. W3 adds the systemd action whitelist and script
+execution domain. See [docs/ops-gateway.md](../docs/ops-gateway.md) for the
+ticket, WAL, socket, and script registration contract.

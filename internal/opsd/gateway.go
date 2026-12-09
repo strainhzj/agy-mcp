@@ -41,13 +41,22 @@ type Gateway struct {
 	systemd SystemdExecutor
 	scripts *ScriptRegistry
 	serial  sync.Mutex
+	// systemdUnits is the deployment's closed unit allowlist (the systemd
+	// domain's authority boundary under worker self-service issuance). An
+	// empty set refuses every unit: the domain is fail-closed until the
+	// deployment names its units.
+	systemdUnits map[string]bool
 }
 
-func NewGateway(ledger *Ledger, graph UnitGraph, systemd SystemdExecutor, scripts *ScriptRegistry) (*Gateway, error) {
+func NewGateway(ledger *Ledger, graph UnitGraph, systemd SystemdExecutor, scripts *ScriptRegistry, systemdUnits []string) (*Gateway, error) {
 	if ledger == nil {
 		return nil, fmt.Errorf("gateway ledger is required")
 	}
-	return &Gateway{ledger: ledger, graph: graph, systemd: systemd, scripts: scripts}, nil
+	units := make(map[string]bool, len(systemdUnits))
+	for _, unit := range systemdUnits {
+		units[unit] = true
+	}
+	return &Gateway{ledger: ledger, graph: graph, systemd: systemd, scripts: scripts, systemdUnits: units}, nil
 }
 
 func (g *Gateway) Ledger() *Ledger { return g.ledger }
@@ -66,6 +75,12 @@ func (g *Gateway) IssueSystemdTicket(jobID string, action SystemdAction, ttl tim
 	defer g.serial.Unlock()
 	if err := action.Validate(); err != nil {
 		return "", err
+	}
+	// The allowlist is checked at issuance too, not only at execution: a
+	// unit outside the deployment's list should never have a ticket minted
+	// for it, so the refusal is visible before any one-time state is spent.
+	if !g.systemdUnits[action.Unit] {
+		return "", fmt.Errorf("%w: unit %q is outside the deployment's systemd unit allowlist", ErrActionRejected, action.Unit)
 	}
 	return g.ledger.IssueTicket(jobID, action.Canonical(), ttl)
 }
@@ -100,6 +115,12 @@ func (g *Gateway) ExecuteSystemd(ctx context.Context, jobID, rawTicket string, a
 	}
 	if g.systemd == nil || g.graph == nil {
 		return result, g.reject(jobID, rawTicket, ErrSystemdUnavailable)
+	}
+	// Defense in depth: the allowlist held at issuance is re-checked here so
+	// the execution surface stays closed even if a future path mints tickets
+	// without the gateway's issuer.
+	if !g.systemdUnits[action.Unit] {
+		return result, g.reject(jobID, rawTicket, fmt.Errorf("%w: unit %q is outside the deployment's systemd unit allowlist", ErrActionRejected, action.Unit))
 	}
 	impact, err := AnalyzeSystemdAction(ctx, g.graph, action)
 	if err != nil {

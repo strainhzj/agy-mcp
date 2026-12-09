@@ -20,7 +20,7 @@ const startTimeMandatory = true
 // time that already differs for a PID recycled after a reboot, so boot pinning
 // is subsumed (mirrors liveness_windows.go). The non-empty value keeps
 // StartJob's "boot id unreadable" warning dormant.
-func readBootID() string { return "darwin" }
+var readBootID = func() string { return "darwin" }
 
 // readStartTimeTicks returns pid's start time as microseconds since the Unix
 // epoch, read from kp_proc.p_starttime via the typed kern.proc.pid accessor

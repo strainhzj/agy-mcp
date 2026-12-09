@@ -10,6 +10,97 @@ import (
 	"testing"
 )
 
+// TestCgroupSpawnSupportedOnLinux pins the platform gate: the Linux build
+// reports the clone3 primitive as available, so the supervisor's raw-spawn
+// gate opens and writable jobs are born inside their delegated group.
+// Reverting CgroupSpawnUnsupported to syscall.ENOSYS turns this red (that
+// bug kept the whole isolation chain dead in production).
+func TestCgroupSpawnSupportedOnLinux(t *testing.T) {
+	if CgroupSpawnUnsupported != nil {
+		t.Fatalf("CgroupSpawnUnsupported = %v on Linux; the raw-spawn gate stays closed", CgroupSpawnUnsupported)
+	}
+}
+
+// pipeAtFD3 returns a pipe whose read end sits exactly on descriptor 3 -
+// the boundary the handshake dup plan must survive. If the runtime keeps a
+// permanent holder on descriptor 3, the test skips: pinning the from==to
+// case is its whole point, and a different descriptor would silently test
+// the wrong branch.
+func pipeAtFD3(t *testing.T) (pr, pw *os.File) {
+	t.Helper()
+	for range 64 {
+		a, b, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.Fd() == 3 {
+			return a, b
+		}
+		_ = a.Close()
+		_ = b.Close()
+	}
+	t.Skip("no free descriptor 3 in this process; cannot pin the from==to dup boundary")
+	return nil, nil
+}
+
+// TestSpawnExtraDupPassesFD3 pins the extra-descriptor plumbing of the raw
+// spawn (the fd 3 handshake): a dup source that IS descriptor 3 must
+// survive the exec - dup2 cannot clear its close-on-exec flag, so the fcntl
+// branch is what keeps the handshake pipe alive (removing that branch turns
+// this red) - and a moved source must arrive at its target number.
+func TestSpawnExtraDupPassesFD3(t *testing.T) {
+	tmp := t.TempDir()
+	out3 := filepath.Join(tmp, "out3")
+	out5 := filepath.Join(tmp, "out5")
+	script := filepath.Join(tmp, "rd3.sh")
+	body := "#!/bin/sh\ndd bs=1 count=1 <&3 > \"" + out3 + "\" 2>/dev/null\ndd bs=1 count=1 <&5 > \"" + out5 + "\" 2>/dev/null\n"
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	pr3, pw3 := pipeAtFD3(t)
+	defer func() { _ = pr3.Close() }()
+	defer func() { _ = pw3.Close() }()
+	pr5, pw5, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pr5.Close() }()
+	defer func() { _ = pw5.Close() }()
+	// The tokens are in the pipes before the fork, so the child reads them
+	// whenever it gets scheduled; no parent-side release ordering involved.
+	if _, err := pw3.WriteString("G"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pw5.WriteString("G"); err != nil {
+		t.Fatal(err)
+	}
+	pid, err := SpawnIntoCgroup(0, script, []string{script}, nil, SpawnOptions{
+		ExtraDups: []Dup{{From: pr3, To: 3}, {From: pr5, To: 5}},
+	})
+	if err != nil {
+		t.Fatalf("spawn: %v", err)
+	}
+	code, err := WaitPid(pid)
+	if err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+	if code != 0 {
+		t.Fatalf("child exit = %d, want 0 (a failed fd-3 read reports the dd failure)", code)
+	}
+	for _, tc := range []struct {
+		name, path string
+	}{
+		{"fd 3 survives the exec when the source is fd 3", out3},
+		{"fd 5 receives the moved source", out5},
+	} {
+		b, err := os.ReadFile(tc.path)
+		if err != nil || string(b) != "G" {
+			t.Fatalf("%s: out = %q (%v), want G", tc.name, b, err)
+		}
+	}
+}
+
 // TestSpawnPlainForkExec runs everywhere: the raw clone3+exec shape with no
 // cgroup binding must exec, pass the child's stdio, and reap to the child's
 // exit code. Removing the child-side dup/exec raw syscalls turns this red

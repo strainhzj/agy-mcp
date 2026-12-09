@@ -22,8 +22,9 @@ type handshake struct {
 	child *os.File // the worker's fd 3
 	pw    *os.File // the supervisor's write end
 
-	once   sync.Once
-	wroteG bool
+	childOnce sync.Once
+	once      sync.Once
+	wroteG    bool
 }
 
 // newHandshake builds the pipe pair.
@@ -33,6 +34,19 @@ func newHandshake() (*handshake, error) {
 		return nil, err
 	}
 	return &handshake{child: pr, pw: pw}, nil
+}
+
+// closeChild drops the supervisor's own copy of the worker's fd 3
+// (idempotent). SpawnIntoCgroup has dup'd the descriptor into the child by
+// then, so the parent's copy is dead weight - and because every holder of a
+// pipe keeps it alive, an unclosed copy would keep a refused wrapper's read
+// from ever seeing EOF.
+func (h *handshake) closeChild() {
+	h.childOnce.Do(func() {
+		if h.child != nil {
+			_ = h.child.Close()
+		}
+	})
 }
 
 // release ends the handshake exactly once: pass writes 'G' before closing

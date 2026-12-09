@@ -18,18 +18,16 @@ import (
 // job (the unsupported stub); only darwin (no fallback) sets it true.
 const startTimeMandatory = false
 
-// bootID reads the kernel boot id once and caches it. The value is stable for
-// the lifetime of the process, so liveness checks (which run per poll) do not
-// re-read /proc each time.
-var bootID = sync.OnceValue(func() string {
+// readBootID reads the kernel boot id (cached in bootID below). It is a
+// package variable so the admission-sweep tests can pin a boot id without
+// touching /proc.
+var readBootID = sync.OnceValue(func() string {
 	b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
 	if err != nil {
 		return ""
 	}
 	return strings.TrimSpace(string(b))
 })
-
-func readBootID() string { return bootID() }
 
 // processAlive reports whether the job's recorded supervisor PID is still a
 // live supervisor process from the current boot.

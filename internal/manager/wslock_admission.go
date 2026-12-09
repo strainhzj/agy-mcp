@@ -16,13 +16,15 @@ import (
 // wslock_busy marker and the ExitWsLockBusy sentinel onto the real job dir
 // (see supervisor.run).
 //
-// The sweep's rules: a live supervisor keeps its row (its right is
-// guaranteed by the kernel lock it still holds); a dead supervisor whose
-// worker never passed the barrier (armed) or never existed (none) leaves a
-// removable row; a dead supervisor whose row says the worker was running
-// needs the delegated-cgroup population check to know whether the worker
-// still lives, which lands with the atomic-group wiring - until then the
-// admission refuses rather than guessing (fail-closed).
+// The sweep's rules (design section 4.4-2): a live supervisor keeps its row
+// (its right is guaranteed by the kernel lock it still holds); a dead
+// supervisor whose worker never passed the barrier (armed) or never existed
+// (none) leaves a removable row; a dead supervisor whose row says the worker
+// was running needs a kernel verdict on whether that worker still lives -
+// a previous boot's rows sweep outright (the kernel killed everything at
+// reboot), same-boot rows are decided by the delegated-cgroup population
+// check in canSweepDeadRunningHolder, and an unverifiable row refuses the
+// admission (fail-closed).
 func (m *Manager) admitWorkspace(access string) error {
 	release, err := wslock.AdmissionMutex(m.cfg.StateDir)
 	if err != nil {
@@ -52,7 +54,18 @@ func (m *Manager) admitWorkspace(access string) error {
 				return fmt.Errorf("workspace admission: %w", err)
 			}
 		default:
-			return fmt.Errorf("workspace holder %s records a running worker whose supervisor is gone; admission refused (the delegated-cgroup sweep is not wired yet)", h.JobID)
+			// A dead supervisor whose row says the worker was running: the
+			// sweep needs a kernel verdict on whether that worker still lives
+			// before it may drop the row. canSweepDeadRunningHolder answers
+			// from the boot id and the delegated-cgroup population and
+			// removes the emptied group; anything unverifiable refuses.
+			ok, reason := m.canSweepDeadRunningHolder(h)
+			if !ok {
+				return fmt.Errorf("workspace holder %s records a running worker whose supervisor is gone; admission refused (%s)", h.JobID, reason)
+			}
+			if err := wslock.RemoveHolder(m.cfg.StateDir, h.JobID); err != nil {
+				return fmt.Errorf("workspace admission: %w", err)
+			}
 		}
 	}
 

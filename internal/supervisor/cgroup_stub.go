@@ -11,4 +11,8 @@ func selfCgroupPath() (string, error) { return "", errCgroupStub }
 
 func jobCgroupPath(jobID string) string { return "" }
 
+// sweepJobCgroup mirrors the Linux cleanup helper; the raw-spawn machinery
+// that calls it never activates off Linux.
+func sweepJobCgroup(jobCG string) {}
+
 var errCgroupStub = errors.New("delegated cgroups are Linux-only")

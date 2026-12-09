@@ -60,16 +60,60 @@ func TestAdmitWorkspaceSweepsDeadArmedHolder(t *testing.T) {
 }
 
 // TestAdmitWorkspaceRefusesDeadRunningHolder pins the fail-closed half: a
-// dead supervisor whose row says the worker was running needs the
-// delegated-cgroup population check to know whether the worker still lives,
-// so the admission refuses rather than guessing (the check lands with the
-// atomic-group wiring, design section 6 W1 carrier re-run).
+// dead supervisor whose row says the worker was running needs a kernel
+// verdict on whether that worker still lives; a same-boot row that carries
+// no cgroup path cannot be verified, so the admission refuses and the row
+// stays.
 func TestAdmitWorkspaceRefusesDeadRunningHolder(t *testing.T) {
 	m := writableManager(t)
 	writeDeadHolder(t, m.cfg.StateDir, "job-dead-running", wslock.WorkerRunning)
 	err := m.admitWorkspace("workspace-write")
 	if err == nil || !strings.Contains(err.Error(), "running worker") {
 		t.Fatalf("dead running holder = %v, want a refusal", err)
+	}
+	rows, err := wslock.LoadHolders(m.cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].JobID != "job-dead-running" {
+		t.Fatalf("refused holder was swept anyway: %+v", rows)
+	}
+}
+
+// pinBootID pins the boot id the sweep compares against, without touching
+// /proc.
+func pinBootID(t *testing.T, id string) {
+	t.Helper()
+	orig := readBootID
+	readBootID = func() string { return id }
+	t.Cleanup(func() { readBootID = orig })
+}
+
+// TestAdmitWorkspaceSweepsDeadRunningHolderAcrossReboot pins the recovery
+// rule (design section 4.4-2): every process from a previous boot was
+// killed by the kernel at reboot, so a dead supervisor's running row from
+// that boot sweeps outright - even with no cgroup path to check. Without
+// this the whole instance would stay wedged until a human deleted the row
+// (the SIGKILL/OOM/power-cycle case).
+func TestAdmitWorkspaceSweepsDeadRunningHolderAcrossReboot(t *testing.T) {
+	m := writableManager(t)
+	pinBootID(t, "current-boot")
+	if err := wslock.WriteHolder(m.cfg.StateDir, wslock.Holder{
+		JobID: "job-old-boot", Mode: wslock.ModeExclusive,
+		SupervisorPID: 0, WorkerState: wslock.WorkerRunning,
+		BootID: "previous-boot",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.admitWorkspace("workspace-write"); err != nil {
+		t.Fatalf("admission after reboot = %v, want success", err)
+	}
+	rows, err := wslock.LoadHolders(m.cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("previous-boot holder survived the sweep: %+v", rows)
 	}
 }
 

@@ -137,6 +137,13 @@ if [ -n "$PI_MOUNTS" ]; then
         case "$host" in
             ""|*[[:space:]]*) die "PI_MOUNTS row $row ($id): host_path must not contain whitespace" ;;
         esac
+        # The generated wrapper splices the mount binds through one unquoted
+        # expansion of a generated variable under set -f, so the baked host
+        # path must stay inside a conservative character set: anything else
+        # (quotes, dollar, glob metacharacters) would land in the generated
+        # shell unguarded, and is refused here where the operator is looking.
+        host_extra=$(printf '%s' "$host" | tr -d 'A-Za-z0-9./_+-')
+        [ -z "$host_extra" ] || die "PI_MOUNTS row $row ($id): host_path carries characters outside A-Za-z0-9./_+- ('$host_extra')"
         case "$ro" in ro|rw) ;; *) die "PI_MOUNTS row $row ($id): read_only must be ro or rw" ;; esac
         case "$minacc" in read-only|workspace-write|ops) ;; *) die "PI_MOUNTS row $row ($id): min_access must be read-only, workspace-write or ops" ;; esac
         if [ "$ro" = ro ] && [ "$minacc" != read-only ]; then
@@ -186,6 +193,28 @@ if [ -n "$PI_MOUNTS" ] && [ "$PI_WORKSPACE_KIND" = snapshot ]; then
     die "PI_MOUNTS requires a copy or live workspace; a snapshot instance serves no writable tree to mount beside"
 fi
 case "$PI_ACCESS_CEILING" in read-only|workspace-write|ops) ;; *) die "PI_ACCESS_CEILING must be read-only, workspace-write or ops" ;; esac
+# Rank order of the access levels, shared by this ceiling check and the
+# per-mount blocks baked into the generated wrapper.
+mount_rank() {
+    case "$1" in
+        read-only) printf '1\n' ;;
+        workspace-write) printf '2\n' ;;
+        ops) printf '3\n' ;;
+        *) printf '0\n' ;;
+    esac
+}
+# A mount row above the instance ceiling could never be mounted by any job
+# the instance admits; refuse the configuration instead of silently serving a
+# mount list that lies (the manifest would advertise an access level no job
+# can reach).
+ci=0
+for cid in $MOUNT_IDS; do
+    ci=$((ci+1))
+    cminacc=$(printf '%s\n' $MOUNT_MINACC | sed -n "${ci}p")
+    if [ "$(mount_rank "$cminacc")" -gt "$(mount_rank "$PI_ACCESS_CEILING")" ]; then
+        die "PI_MOUNTS row ($cid): min_access $cminacc exceeds the instance access ceiling $PI_ACCESS_CEILING; no admitted job could ever mount it"
+    fi
+done
 if [ "$PI_WORKSPACE_KIND" = snapshot ] && [ "$PI_ACCESS_CEILING" != read-only ]; then
     die "a snapshot workspace is always read-only"
 fi
@@ -348,14 +377,27 @@ fi
 # A dead supervisor does not make a populated delegated domain safe to reuse.
 # Refuse before staging or probing when any job cgroup still reports processes
 # (W0-6b-3). systemd normally empties these on stop; this catches detached or
-# externally reparented remnants.
+# externally reparented remnants. cgroup.procs is the authoritative population
+# signal (the v2 interface has no populated field on every host; MEASURED,
+# W0-8): a leftover process file with content dies outright, while
+# cgroup.events is only a second opinion consulted where the populated field
+# actually exists.
 if [ -n "${PI_CGROUP:-}" ] && [ -d "$PI_CGROUP/jobs" ]; then
+    procs_list=$(find "$PI_CGROUP/jobs" -name cgroup.procs -type f -print 2>/dev/null || true)
+    while IFS= read -r procs; do
+        [ -n "$procs" ] || continue
+        if [ -n "$(cat "$procs" 2>/dev/null || true)" ]; then
+            die "delegated job cgroup is not empty: $procs holds processes"
+        fi
+    done <<PROCS
+$procs_list
+PROCS
     events_list=$(find "$PI_CGROUP/jobs" -name cgroup.events -type f -print 2>/dev/null || true)
     while IFS= read -r events; do
         [ -n "$events" ] || continue
         populated=$(awk '$1 == "populated" {print $2}' "$events" 2>/dev/null || true)
-        if [ "$populated" != "0" ]; then
-            die "delegated job cgroup is not empty: $events (populated=${populated:-unknown})"
+        if [ -n "$populated" ] && [ "$populated" != "0" ]; then
+            die "delegated job cgroup is not empty: $events (populated=$populated)"
         fi
     done <<EVENTS
 $events_list
@@ -726,10 +768,71 @@ chmod 555 "$stage/bin/agy-mcp"
     printf '#!/bin/sh\n'
     printf '# Worker wrapper written by launch-pi.sh; do not edit in place.\n'
     printf 'set -eu\n'
+    # Everything the v1 snapshot wrapper must not carry sits between the two
+    # marker lines: the sed pass below deletes the whole range for snapshot
+    # deployments, which serve one fixed read-only bind and consume no access
+    # variable at all.
+    printf '#__agy_access_begin\n'
+    printf 'set -f\n'
     printf 'access="${AGY_WORKER_ACCESS:-read-only}"\n'
     printf 'case "$access" in read-only|workspace-write|ops) ;; *) exit 126 ;; esac\n'
+    # Rank of the job's access level; the mount blocks below compare it with
+    # each mount's min rank, so a job only ever receives the mounts its
+    # admission level allows (a read-only job never sees a rw mount; an ops
+    # mount only exists for an ops job).
+    printf 'access_rank() {\n'
+    printf '    case "$1" in\n'
+    printf '        read-only) echo 1 ;;\n'
+    printf '        workspace-write) echo 2 ;;\n'
+    printf '        ops) echo 3 ;;\n'
+    printf '        *) exit 126 ;;\n'
+    printf '    esac\n'
+    printf '}\n'
+    printf 'arank=$(access_rank "$access")\n'
+    # The pre-release handshake (design section 4.0-9): a write or ops worker
+    # blocks here until the supervisor releases it with one G on fd 3; EOF
+    # refuses the job before the namespace even exists. Read-only jobs and
+    # the cold-start probe never touch fd 3. The read is one byte; the close
+    # guarantees agy never holds the handshake pipe.
+    printf 'if [ "$access" = workspace-write ] || [ "$access" = ops ]; then\n'
+    printf '    tok=$(dd bs=1 count=1 <&3 2>/dev/null) || true\n'
+    printf '    [ "$tok" = G ] || exit 125\n'
+    printf '    exec 3<&-\n'
+    printf 'fi\n'
     printf 'root_flag="--ro-bind"\n'
     printf 'if [ "$access" = workspace-write ] || [ "$access" = ops ]; then root_flag="--bind"; fi\n'
+    printf 'mount_args=""\n'
+    printf '#__agy_access_end\n'
+    if [ "$PI_WORKSPACE_KIND" != snapshot ]; then
+        # Per-mount bind blocks: each mount is baked with the min rank its
+        # row declared, and the wrapper appends it to mount_args only when
+        # the job's access reaches that rank (ro rows always bind read-only;
+        # rw rows bind read-write for every job that can see them, since a
+        # read-only job's rank never reaches their min). The accumulated
+        # variable is spliced UNQUOTED into the exec line on purpose: every
+        # path in it passed the launcher's character-set check, and set -f
+        # (top of script) makes the expansion split-and-no-glob. The blocks
+        # sit BEFORE the exec: a comment or if-statement landing inside the
+        # backslash-continued exec command would terminate the logical line
+        # (MEASURED 2026-12-03) and truncate the mount set out of it.
+        mount_idx=0
+        for mount_id in $MOUNT_IDS; do
+            mount_idx=$((mount_idx+1))
+            host=$(printf '%s\n' $MOUNT_HOSTS | sed -n "${mount_idx}p")
+            ro=$(printf '%s\n' $MOUNT_ROS | sed -n "${mount_idx}p")
+            minacc=$(printf '%s\n' $MOUNT_MINACC | sed -n "${mount_idx}p")
+            minrank=$(mount_rank "$minacc")
+            printf '# mount %s: min_access %s\n' "$mount_id" "$minacc"
+            printf 'if [ "$arank" -ge %d ]; then\n' "$minrank"
+            if [ "$ro" = ro ]; then
+                printf '    mount_args="$mount_args --ro-bind %s /mounts/%s"\n' "$host" "$mount_id"
+            else
+                printf '    if [ "$access" = read-only ]; then mbind="--ro-bind"; else mbind="--bind"; fi\n'
+                printf '    mount_args="$mount_args $mbind %s /mounts/%s"\n' "$host" "$mount_id"
+            fi
+            printf 'fi\n'
+        done
+    fi
     printf 'export HOME=/home/worker\n'
     printf 'export PATH=/usr/local/bin:/usr/bin:/bin\n'
     if [ "$PI_WORKSPACE_KIND" != snapshot ] && [ -n "$PI_TOOLCHAIN_DIR" ]; then
@@ -768,17 +871,7 @@ chmod 555 "$stage/bin/agy-mcp"
         printf '  --ro-bind /stage/hooks /workspace/.agents \\\n'
         printf '  --ro-bind /stage/git-config /workspace/.git/config \\\n'
         printf '  --ro-bind /stage/git-hooks /workspace/.git/hooks \\\n'
-        mount_idx=0
-        for mount_id in $MOUNT_IDS; do
-            mount_idx=$((mount_idx+1))
-            host=$(printf '%s\n' $MOUNT_HOSTS | sed -n "${mount_idx}p")
-            ro=$(printf '%s\n' $MOUNT_ROS | sed -n "${mount_idx}p")
-            if [ "$ro" = ro ]; then
-                printf '  --ro-bind %s /mounts/%s \\\n' "$host" "$mount_id"
-            else
-                printf '  --bind %s /mounts/%s \\\n' "$host" "$mount_id"
-            fi
-        done
+        printf '  $mount_args \\\n'
         printf '  --size %s --tmpfs /gocache \\\n' "$PI_GOCACHE_BYTES"
         printf '  --setenv GOPROXY off \\\n'
         printf '  --setenv GOSUMDB off \\\n'
@@ -851,15 +944,14 @@ chmod 555 "$stage/bin/agy-mcp"
     fi
 } > "$stage/bin/agy-wrapped"
 chmod 555 "$stage/bin/agy-wrapped"
-# Preserve the v1 wrapper byte-for-byte: the access selector exists only for
-# writable workspaces. Snapshot deployments keep the historical fixed RO bind
-# and do not consume an access variable.
+# Preserve the v1 wrapper shape: the access selector, the rank helper, the
+# fd 3 handshake barrier and the mount machinery exist only for writable
+# workspaces. Snapshot deployments keep the historical fixed RO bind and do
+# not consume an access variable, so the whole marked access block is
+# deleted; the root bind line falls back to its literal spelling.
 if [ "$PI_WORKSPACE_KIND" = snapshot ]; then
     sed -i \
-        -e '/^access=/d' \
-        -e '/^case "$access"/d' \
-        -e '/^root_flag=/d' \
-        -e '/^if \[ "$access"/d' \
+        -e '/^#__agy_access_begin$/,/^#__agy_access_end$/d' \
         -e 's|"$root_flag" /snapshot|--ro-bind /snapshot|' \
         -e 's/unset AGY_WORKER_ACCESS; //' \
         "$stage/bin/agy-wrapped"

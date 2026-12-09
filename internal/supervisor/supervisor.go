@@ -36,6 +36,11 @@ const killGrace = 10 * time.Second
 // deadline disabled and cmd.Wait could block forever on a hung agy.
 const fallbackTimeout = time.Hour
 
+// refusalReapGrace bounds how long the supervisor waits for a refused worker
+// to exit after the handshake's EOF (which the wrapper answers with an
+// immediate exit 125) before escalating to SIGKILL on the worker's session.
+const refusalReapGrace = 5 * time.Second
+
 // drainGrace bounds how long the supervisor waits, after agy has been reaped,
 // for the stdout stream to reach EOF on its own.
 //
@@ -432,26 +437,25 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 	// silently falling back to a migration-shaped spawn.
 	rawSpawn := false
 	var jobCGFile *os.File
+	jobCG := ""
 	var hs *handshake
 	if protectedJob && (m.Access == string(policy.AccessWorkspaceWrite) || m.Access == string(policy.AccessOps)) && proc.CgroupSpawnUnsupported == nil {
-		cgDir, cgErr := selfCgroupPath()
-		jobCG := ""
-		if cgErr == nil {
-			jobCG = filepath.Join(cgDir, "jobs", "job-"+m.ID)
-			if mkErr := os.MkdirAll(jobCG, 0o700); mkErr != nil {
-				cgErr = mkErr
-			}
-		}
-		if cgErr == nil {
-			jobCGFile, cgErr = os.Open(jobCG)
-		}
+		f, path, cgErr := cgroupForJob(m.ID)
 		if cgErr == nil {
 			hs, cgErr = newHandshake()
 		}
 		if cgErr != nil {
+			if f != nil {
+				_ = f.Close()
+			}
 			return failSpawn(jobDir, m.ID, fmt.Errorf("job %s: cgroup spawn setup: %w", m.ID, cgErr))
 		}
-		defer jobCGFile.Close()
+		jobCGFile, jobCG = f, path
+		defer func() {
+			if jobCGFile != nil {
+				_ = jobCGFile.Close()
+			}
+		}()
 		rawSpawn = true
 	}
 
@@ -490,14 +494,22 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 		errPr, errPw, perr := os.Pipe()
 		if perr != nil {
 			_ = pw.Close()
+			hs.closeChild()
 			hs.release(false)
+			_ = os.Remove(jobCG)
 			return failSpawn(jobDir, m.ID, perr)
 		}
 		go func() {
 			_, _ = io.Copy(errW, errPr)
 			_ = errPr.Close()
 		}()
-		spawnPID, serr := proc.SpawnIntoCgroup(jobCGFile.Fd(), cmd.Path, cmd.Args, cmd.Env,
+		// fd 0 is SpawnIntoCgroup's documented plain-fork form; only the test
+		// injection in cgroupForJob produces it (a nil file), never production.
+		var cgFD uintptr
+		if jobCGFile != nil {
+			cgFD = jobCGFile.Fd()
+		}
+		spawnPID, serr := proc.SpawnIntoCgroup(cgFD, cmd.Path, cmd.Args, cmd.Env,
 			proc.SpawnOptions{
 				Dir: cmd.Dir, Setsid: true,
 				Stdin: devnull, Stdout: pw, Stderr: errPw,
@@ -506,10 +518,16 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 		_ = errPw.Close()
 		if serr != nil {
 			_ = pw.Close()
+			hs.closeChild()
 			hs.release(false)
+			_ = os.Remove(jobCG)
 			return failSpawn(jobDir, m.ID, fmt.Errorf("job %s: cgroup spawn: %w", m.ID, serr))
 		}
 		workerPID = spawnPID
+		// The child holds its own dup of fd 3 now; the supervisor's copy would
+		// only keep the pipe alive - and a refused wrapper from ever seeing
+		// EOF - so drop it at once.
+		hs.closeChild()
 		trail.phase("spawned")
 		// The pre-release gate (design section 4.0-9): the workspace state the
 		// admission vetted is re-checked against the on-disk reality before
@@ -517,7 +535,16 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 		// wrapper never execs agy), records the degraded shape, and fails the
 		// job.
 		if checkErr := preReleaseChecks(m, jobDir); checkErr != nil {
+			// The refusal closes the handshake with EOF: the wrapper exits 125
+			// before exec'ing agy. Reap the worker and empty the delegated
+			// group BEFORE the sentinel, so no child outlives the job record
+			// and no live group residue is left behind. The stream pipe's
+			// write end dies with the same close: the child is being reaped,
+			// so nothing else holds it and the drain goroutine can reach EOF.
+			_ = pw.Close()
 			hs.release(false)
+			reapRefusedWorker(m.ID, workerPID)
+			sweepJobCgroup(jobCG)
 			_ = jobstore.WriteExitCodeDir(jobDir, jobstore.ExitSpawnFail)
 			trail.phase("refused")
 			trail.AuditComplete = true
@@ -541,7 +568,14 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 	if m.Access != "" {
 		if h, err := wslock.LoadHolder(filepath.Dir(filepath.Dir(jobDir)), m.ID); err == nil {
 			h.WorkerState = wslock.WorkerRunning
-			h.CgroupPath = jobCgroupPath(m.ID)
+			if rawSpawn {
+				// The group the worker was born into; identical to
+				// jobCgroupPath in production, and exact under the test
+				// injection.
+				h.CgroupPath = jobCG
+			} else {
+				h.CgroupPath = jobCgroupPath(m.ID)
+			}
 			_ = wslock.WriteHolder(filepath.Dir(filepath.Dir(jobDir)), h)
 		}
 	}
@@ -644,6 +678,11 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 		rawWaitFailed = werr != nil
 		rawSignalTerm = werr == nil && code == 128+int(syscall.SIGTERM)
 		waitErr = werr
+		// The worker is reaped: drop its delegated group (best effort). A
+		// descendant that outlived the PID namespace kill keeps the group
+		// populated; the sweep leaves it for the admission sweep and only
+		// logs, never blocking the terminal sentinel.
+		sweepJobCgroup(jobCG)
 	} else {
 		waitErr = cmd.Wait()
 	}

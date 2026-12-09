@@ -16,7 +16,7 @@ import "github.com/tphakala/agy-mcp/v2/internal/jobstore"
 // job (the unsupported stub); only darwin (no fallback) sets it true.
 const startTimeMandatory = false
 
-func readBootID() string { return "" }
+var readBootID = func() string { return "" }
 
 func readStartTimeTicks(_ int) (uint64, bool) { return 0, false }
 

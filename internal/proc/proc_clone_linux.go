@@ -48,9 +48,14 @@ type cloneArgs struct {
 }
 
 // CgroupSpawnUnsupported reports that the clone3 primitive is unavailable on
-// this platform; a writable admission refuses rather than spawning with a
-// migration window.
-var CgroupSpawnUnsupported error = syscall.ENOSYS
+// this platform. On Linux the primitive is supported (MEASURED, W0-8), so the
+// value is nil and the supervisor's writable spawn takes the atomic
+// clone3(CLONE_INTO_CGROUP) path; its setup failures (a missing or unwritable
+// delegated cgroup) surface as ExitSpawnFail, never as a fallback to a
+// migration-shaped spawn. The non-Linux stub keeps syscall.ENOSYS so a
+// writable admission refuses there rather than spawning with a migration
+// window.
+var CgroupSpawnUnsupported error = nil
 
 // SpawnOptions carries the child-shaping flags of SpawnIntoCgroup.
 type SpawnOptions struct {
@@ -162,10 +167,18 @@ func SpawnIntoCgroup(cgDirFD uintptr, argv0 string, argv []string, env []string,
 		// or exit, nothing else. dup2 (not dup3) keeps the widest kernel
 		// compatibility here; the stdio descriptors the exec leaves behind
 		// are the dup targets, and every source descriptor carries
-		// close-on-exec, so the exec itself reaps the originals.
+		// close-on-exec, so a moved descriptor's original is reaped by the
+		// exec itself.
 		for _, d := range dups {
 			if d.from != d.to {
 				syscall.RawSyscall(syscall.SYS_DUP2, uintptr(d.from), uintptr(d.to), 0)
+			} else {
+				// A self-dup (the fd 3 handshake exactly when the pipe lands
+				// on descriptor 3) cannot move anything: dup2 is a no-op that
+				// leaves close-on-exec set, and the exec would close the very
+				// descriptor the child is meant to receive. Clear the flag
+				// with fcntl so the exec keeps fd 3.
+				syscall.RawSyscall(syscall.SYS_FCNTL, uintptr(d.to), syscall.F_SETFD, 0)
 			}
 		}
 		switch {

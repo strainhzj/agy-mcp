@@ -21,7 +21,7 @@ const startTimeMandatory = false
 // returns a fixed non-empty sentinel (rather than "") so StartJob's "boot id
 // unreadable; cross-boot liveness degraded" warning, which is meaningful only for
 // the Linux boot-relative start time, stays dormant here.
-func readBootID() string { return "windows" }
+var readBootID = func() string { return "windows" }
 
 // readStartTimeTicks returns pid's creation time as a uint64 FILETIME (100ns
 // ticks since 1601-01-01 UTC). Being absolute wall-clock, it uniquely pins a

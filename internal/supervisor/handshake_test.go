@@ -4,6 +4,7 @@ package supervisor
 
 import (
 	"os"
+	"syscall"
 	"testing"
 )
 
@@ -63,4 +64,33 @@ func TestHandshakeChildFDIsThree(t *testing.T) {
 		t.Fatal("child end is not a usable file")
 	}
 	_ = os.FileMode(0)
+}
+
+// TestHandshakeCloseChildIdempotent pins the parent-side cleanup: the
+// supervisor drops its copy of the worker's fd 3 right after SpawnIntoCgroup
+// dup'd it into the child, and the close is idempotent. The worker's own
+// dup (simulated here with a second descriptor on the same pipe) keeps the
+// pipe readable, so release(true) still delivers the G through the child's
+// copy.
+func TestHandshakeCloseChildIdempotent(t *testing.T) {
+	hs, err := newHandshake()
+	if err != nil {
+		t.Fatal(err)
+	}
+	childDupFD, err := syscall.Dup(int(hs.child.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	childDup := os.NewFile(uintptr(childDupFD), "child-dup")
+	defer func() { _ = childDup.Close() }()
+	hs.closeChild()
+	hs.closeChild() // idempotent
+	hs.release(true)
+	if !hs.passed() {
+		t.Fatal("passed() = false after closeChild + release(true)")
+	}
+	buf := make([]byte, 1)
+	if _, err := childDup.Read(buf); err != nil || buf[0] != 'G' {
+		t.Fatalf("child-side read after closeChild = %q (%v), want G", buf, err)
+	}
 }

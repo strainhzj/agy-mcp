@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,50 @@ func writeExecutable(t *testing.T, path, body string) {
 	if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// runWrapperForAccess executes the generated agy-wrapped once at the given
+// access level and returns the fake bwrap argument log plus the run error.
+// tok is the single byte handed to the worker's fd 3 (the handshake the
+// supervisor releases write and ops workers with); an empty tok means no fd
+// 3 content at all (/dev/null, so the handshake read sees EOF).
+func runWrapperForAccess(t *testing.T, stage, root, access, tok string) (string, error) {
+	t.Helper()
+	logPath := filepath.Join(t.TempDir(), "bwrap.log")
+	cmd := exec.Command(filepath.Join(stage, "bin", "agy-wrapped"), "-p", "test")
+	cmd.Env = append(os.Environ(),
+		"FAKE_STAGE="+stage, "FAKE_BWRAP_LOG="+logPath,
+		"PATH="+filepath.Join(root, "bin")+":"+os.Getenv("PATH"),
+		"PI_BWRAP="+filepath.Join(root, "bin", "bwrap"),
+		"AGY_WORKER_ACCESS="+access,
+	)
+	var tokFile *os.File
+	var err error
+	if tok == "" {
+		tokFile, err = os.Open(os.DevNull) // EOF on fd 3
+	} else {
+		tokFile, err = os.CreateTemp(t.TempDir(), "tok")
+		if err == nil {
+			if _, werr := tokFile.WriteString(tok); werr != nil {
+				t.Fatal(werr)
+			}
+			if _, serr := tokFile.Seek(0, 0); serr != nil {
+				t.Fatal(serr)
+			}
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tokFile.Close() })
+	cmd.ExtraFiles = []*os.File{tokFile} // becomes the worker's fd 3
+	out, runErr := cmd.CombinedOutput()
+	log, logErr := os.ReadFile(logPath)
+	if runErr == nil && logErr != nil {
+		t.Fatalf("wrapper access=%s ran but the bwrap log is missing: %v", access, logErr)
+	}
+	_ = out
+	return string(log), runErr
 }
 
 func runLauncherFixture(t *testing.T, kind string) (control, served, stage string) {
@@ -169,32 +214,44 @@ func TestLauncherV1KeepsReadOnlyWrapperShape(t *testing.T) {
 func TestLauncherV2WrapperSelectsRootAccess(t *testing.T) {
 	control, _, stage := runLauncherFixtureWithAccess(t, "copy", "workspace-write")
 	root := filepath.Dir(control)
-	logPath := filepath.Join(root, "wrapper-bwrap.log")
-	env := append(os.Environ(),
-		"FAKE_STAGE="+stage, "FAKE_BWRAP_LOG="+logPath,
-		"PATH="+filepath.Join(root, "bin")+":"+os.Getenv("PATH"),
-		"PI_BWRAP="+filepath.Join(root, "bin", "bwrap"),
-		"AGY_WORKER_ACCESS=workspace-write",
-	)
-	cmd := exec.Command(filepath.Join(stage, "bin", "agy-wrapped"), "-p", "test")
-	cmd.Env = env
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("write wrapper: %v: %s", err, out)
-	}
-	log, err := os.ReadFile(logPath)
+	// Released with G: the write wrapper selects the RW root and runs agy.
+	log, err := runWrapperForAccess(t, stage, root, "workspace-write", "G")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("write wrapper: %v", err)
 	}
-	if !strings.Contains(string(log), "--bind /snapshot /workspace") {
+	if !strings.Contains(log, "--bind /snapshot /workspace") {
 		t.Fatalf("write wrapper did not select RW root: %s", log)
 	}
-	if !strings.Contains(string(log), "--ro-bind /stage/git-config /workspace/.git/config") {
+	if !strings.Contains(log, "--ro-bind /stage/git-config /workspace/.git/config") {
 		t.Fatalf("write wrapper lost the RO config overlay: %s", log)
 	}
-	cmd = exec.Command(filepath.Join(stage, "bin", "agy-wrapped"), "-p", "test")
-	cmd.Env = append(env, "AGY_WORKER_ACCESS=invalid")
-	if err := cmd.Run(); err == nil {
+	// EOF on fd 3 (a refusal never sent a byte): exit 125 and agy never runs.
+	log, err = runWrapperForAccess(t, stage, root, "workspace-write", "")
+	if err == nil {
+		t.Fatal("EOF handshake released the worker")
+	}
+	if log != "" {
+		t.Fatalf("refused worker reached bwrap: %s", log)
+	}
+	// A wrong byte refuses too.
+	log, err = runWrapperForAccess(t, stage, root, "workspace-write", "X")
+	if err == nil {
+		t.Fatal("wrong handshake byte released the worker")
+	}
+	if log != "" {
+		t.Fatalf("refused worker reached bwrap: %s", log)
+	}
+	// An invalid access level is refused by the selector itself.
+	if _, err = runWrapperForAccess(t, stage, root, "invalid", ""); err == nil {
 		t.Fatal("invalid access level was accepted")
+	}
+	// A read-only worker never touches fd 3: no token, and the RO root.
+	log, err = runWrapperForAccess(t, stage, root, "read-only", "")
+	if err != nil {
+		t.Fatalf("read-only wrapper: %v", err)
+	}
+	if !strings.Contains(log, "--ro-bind /snapshot /workspace") {
+		t.Fatalf("read-only wrapper did not select the RO root: %s", log)
 	}
 }
 
@@ -264,6 +321,53 @@ func TestLauncherRefusesPopulatedCgroupBeforeStaging(t *testing.T) {
 	}
 	if after := treeDigest(t, stage); after != before {
 		t.Fatal("populated cgroup launch modified the old stage")
+	}
+	if b, err := os.ReadFile(sentinel); err != nil || string(b) != "keep" {
+		t.Fatalf("stage sentinel = %q (%v)", b, err)
+	}
+}
+
+// TestLauncherRefusesProcessesInCgroupProcsBeforeStaging pins the
+// cgroup.procs half of the leftover check: the v2 interface has no populated
+// field on every host (MEASURED, W0-8), so processes listed in any job
+// group's cgroup.procs refuse the launch on their own - a fixture shaped
+// like such a host (populated procs, absent or empty-0 events) must still
+// die before touching the stage.
+func TestLauncherRefusesProcessesInCgroupProcsBeforeStaging(t *testing.T) {
+	control, _, stage := runLauncherFixtureWithAccess(t, "copy", "workspace-write")
+	root := filepath.Dir(control)
+	cgroup := filepath.Join(root, "cgroup")
+	stale := filepath.Join(cgroup, "jobs", "stale")
+	if err := os.MkdirAll(stale, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The delegated root itself looks healthy (writable procs file); only
+	// the job group under it carries the leftover processes.
+	if err := os.WriteFile(filepath.Join(cgroup, "cgroup.procs"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The leftover-host shape: a populated procs file, and either no events
+	// file at all (kernels without the field) or one reporting empty.
+	if err := os.WriteFile(filepath.Join(stale, "cgroup.procs"), []byte("424242\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stale, "cgroup.events"), []byte("populated 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(stage, "SENTINEL")
+	if err := os.WriteFile(sentinel, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := treeDigest(t, stage)
+	env := append(launcherFixtureEnv(root, "copy", "workspace-write"), "PI_CGROUP="+cgroup)
+	cmd := exec.Command("sh", "launch-pi.sh")
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "cgroup is not empty") {
+		t.Fatalf("populated-procs cgroup launch = %v, %s", err, out)
+	}
+	if after := treeDigest(t, stage); after != before {
+		t.Fatal("populated-procs cgroup launch modified the old stage")
 	}
 	if b, err := os.ReadFile(sentinel); err != nil || string(b) != "keep" {
 		t.Fatalf("stage sentinel = %q (%v)", b, err)
@@ -420,11 +524,14 @@ func TestLauncherMountsManifestAndWrapper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(wrapper), "--ro-bind "+docs+" /mounts/docs") {
-		t.Fatalf("wrapper missing RO docs mount: %s", wrapper)
-	}
-	if !strings.Contains(string(wrapper), "--bind "+build+" /mounts/build") {
-		t.Fatalf("wrapper missing RW build mount: %s", wrapper)
+	// The binds are conditional in the generated wrapper (per-mount rank
+	// blocks), so the text only proves the block exists; the fake-bwrap
+	// runtime log below proves the filtering. Deleting the rank filter turns
+	// the runtime assertions red.
+	for _, want := range []string{"--ro-bind " + docs + " /mounts/docs", "if [ \"$arank\" -ge 1 ]; then"} {
+		if !strings.Contains(string(wrapper), want) {
+			t.Fatalf("wrapper missing mount block %q: %s", want, wrapper)
+		}
 	}
 	outer, err := os.ReadFile(filepath.Join(root, "bwrap-mounts.log"))
 	if err != nil {
@@ -435,7 +542,182 @@ func TestLauncherMountsManifestAndWrapper(t *testing.T) {
 			t.Fatalf("outer namespace missing mount bind %s: %s", want, outer)
 		}
 	}
+	// Per-access runtime filtering (G1): the mounts a worker receives follow
+	// its own admission level, not the instance ceiling.
+	mountFilteringAtRuntime(t, filepath.Join(control2, "stage"), root, docs, build)
 	_ = stage
+}
+
+// mountFilteringAtRuntime executes the generated wrapper once per access
+// level and pins what each level may receive: read-only gets the ro mount
+// only, workspace-write gets ro+rw, ops gets everything its rows allow.
+func mountFilteringAtRuntime(t *testing.T, stage, root, docs, build string) {
+	t.Helper()
+	roLog, err := runWrapperForAccess(t, stage, root, "read-only", "")
+	if err != nil {
+		t.Fatalf("read-only wrapper run: %v", err)
+	}
+	if !strings.Contains(roLog, "--ro-bind "+docs+" /mounts/docs") {
+		t.Fatalf("read-only wrapper lost the ro docs mount: %s", roLog)
+	}
+	if strings.Contains(roLog, "/mounts/build") {
+		t.Fatalf("read-only wrapper leaked the rw build mount: %s", roLog)
+	}
+	rwLog, err := runWrapperForAccess(t, stage, root, "workspace-write", "G")
+	if err != nil {
+		t.Fatalf("workspace-write wrapper run: %v", err)
+	}
+	if !strings.Contains(rwLog, "--ro-bind "+docs+" /mounts/docs") || !strings.Contains(rwLog, "--bind "+build+" /mounts/build") {
+		t.Fatalf("workspace-write wrapper lost its mounts: %s", rwLog)
+	}
+	// An ops-level job (access above the ceiling would be refused by the
+	// manager; the wrapper only sees the resolved level) gets everything its
+	// rows allow, including the barrier handshake.
+	opsLog, err := runWrapperForAccess(t, stage, root, "ops", "G")
+	if err != nil {
+		t.Fatalf("ops wrapper run: %v", err)
+	}
+	if !strings.Contains(opsLog, "--bind "+build+" /mounts/build") {
+		t.Fatalf("ops wrapper lost the rw build mount: %s", opsLog)
+	}
+}
+
+// unixSocketAvailable reports whether this environment can create a unix
+// socket at all (the pi sandbox blocks socket(2)); the ops-ceiling fixture
+// needs a real opsd socket to launch.
+func unixSocketAvailable(t *testing.T) bool {
+	t.Helper()
+	l, err := net.Listen("unix", filepath.Join(t.TempDir(), "probe.sock"))
+	if err != nil {
+		return false
+	}
+	_ = l.Close()
+	return true
+}
+
+// TestLauncherMountsOpsRowNeedsOpsCeiling covers the third rank end to end:
+// an ops-ceiling instance with a docs:ro:read-only, build:rw:workspace-write,
+// opsdir:rw:ops mount set. An ops job receives all three (rw rows rw), a
+// workspace-write job loses opsdir, and a read-only job keeps only docs.
+func TestLauncherMountsOpsRowNeedsOpsCeiling(t *testing.T) {
+	if !unixSocketAvailable(t) {
+		t.Skip("unix sockets unavailable (socket(2) blocked); the ops ceiling needs a real opsd socket")
+	}
+	control, _, _ := runLauncherFixtureWithAccess(t, "copy", "workspace-write")
+	root := filepath.Dir(control)
+	docs, build, opsdir := filepath.Join(root, "docs"), filepath.Join(root, "build"), filepath.Join(root, "opsdir")
+	for _, dir := range []string{docs, build, opsdir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sockDir := filepath.Join(root, "opsd")
+	if err := os.MkdirAll(sockDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sock, err := net.Listen("unix", filepath.Join(sockDir, "ctl.sock"))
+	if err != nil {
+		t.Fatalf("opsd socket fixture: %v", err)
+	}
+	t.Cleanup(func() { _ = sock.Close() })
+	control2 := filepath.Join(root, "control-ops")
+	state2 := filepath.Join(root, "state-ops")
+	for _, dir := range []string{control2, filepath.Join(root, "served", ".agents")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := launcherFixtureEnvWithMounts(root, "copy", "ops",
+		"docs:"+docs+":ro:read-only;build:"+build+":rw:workspace-write;opsdir:"+opsdir+":rw:ops")
+	env = append(env, "PI_OPSD_SOCKET="+filepath.Join(sockDir, "ctl.sock"))
+	for i, kv := range env {
+		switch {
+		case strings.HasPrefix(kv, "PI_CONTROL_DIR="):
+			env[i] = "PI_CONTROL_DIR=" + control2
+		case strings.HasPrefix(kv, "PI_STATE_DIR="):
+			env[i] = "PI_STATE_DIR=" + state2
+		case strings.HasPrefix(kv, "AGY_MCP_OPS_ISSUED_FILE="):
+			env[i] = "AGY_MCP_OPS_ISSUED_FILE=" + filepath.Join(control2, "interlock", "ops-issued")
+		case strings.HasPrefix(kv, "FAKE_BWRAP_LOG="):
+			env[i] = "FAKE_BWRAP_LOG=" + filepath.Join(root, "bwrap-ops.log")
+		}
+	}
+	cmd := exec.Command("sh", "launch-pi.sh")
+	cmd.Dir = "."
+	cmd.Env = env
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("ops-ceiling launcher: %v\n%s", err, out)
+	}
+	manifest, err := os.ReadFile(filepath.Join(control2, "project-manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(manifest), `"min_access":"ops"`) {
+		t.Fatalf("manifest lost the ops row: %s", manifest)
+	}
+	stage := filepath.Join(control2, "stage")
+	opsLog, err := runWrapperForAccess(t, stage, root, "ops", "G")
+	if err != nil {
+		t.Fatalf("ops wrapper run: %v", err)
+	}
+	for _, want := range []string{"--ro-bind " + docs + " /mounts/docs", "--bind " + build + " /mounts/build", "--bind " + opsdir + " /mounts/opsdir"} {
+		if !strings.Contains(opsLog, want) {
+			t.Fatalf("ops wrapper missing %s: %s", want, opsLog)
+		}
+	}
+	rwLog, err := runWrapperForAccess(t, stage, root, "workspace-write", "G")
+	if err != nil {
+		t.Fatalf("workspace-write wrapper run: %v", err)
+	}
+	if strings.Contains(rwLog, "/mounts/opsdir") {
+		t.Fatalf("workspace-write wrapper leaked the ops mount: %s", rwLog)
+	}
+	roLog, err := runWrapperForAccess(t, stage, root, "read-only", "")
+	if err != nil {
+		t.Fatalf("read-only wrapper run: %v", err)
+	}
+	if strings.Contains(roLog, "/mounts/build") || strings.Contains(roLog, "/mounts/opsdir") {
+		t.Fatalf("read-only wrapper leaked rw mounts: %s", roLog)
+	}
+}
+
+// TestLauncherRefusesMountAboveCeiling and the host_path shape check are the
+// launcher's negative controls for the mount contract: a row above the
+// instance ceiling could never be served, and a host path outside the
+// conservative character set could never be baked into the generated wrapper
+// safely. Both refuse before staging.
+func TestLauncherRefusesMountAboveCeiling(t *testing.T) {
+	control, _, _ := runLauncherFixtureWithAccess(t, "copy", "workspace-write")
+	root := filepath.Dir(control)
+	if err := os.MkdirAll(filepath.Join(root, "opsdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name, mounts, wantErr string
+	}{
+		{"ops row over workspace-write ceiling", "opsdir:" + filepath.Join(root, "opsdir") + ":rw:ops", "exceeds the instance access ceiling"},
+		{"glob metacharacter in host path", "docs:/tmp/g*lob:ro:read-only", "characters outside"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := launcherFixtureEnvWithMounts(root, "copy", "workspace-write", tc.mounts)
+			for i, kv := range env {
+				switch {
+				case strings.HasPrefix(kv, "PI_CONTROL_DIR="):
+					env[i] = "PI_CONTROL_DIR=" + filepath.Join(root, "control-neg")
+				case strings.HasPrefix(kv, "PI_STATE_DIR="):
+					env[i] = "PI_STATE_DIR=" + filepath.Join(root, "state-neg")
+				}
+			}
+			cmd := exec.Command("sh", "launch-pi.sh")
+			cmd.Dir = "."
+			cmd.Env = env
+			out, err := cmd.CombinedOutput()
+			if err == nil || !strings.Contains(string(out), tc.wantErr) {
+				t.Fatalf("mounts %q launch = %v, %s", tc.mounts, err, out)
+			}
+		})
+	}
 }
 
 func TestLauncherLiveWorkspaceNegativeControls(t *testing.T) {

@@ -347,10 +347,20 @@ from read-only staged copies. Write workers receive a size-bounded `GOCACHE`
 and offline dependency settings. `PI_TOOLCHAIN_DIR` optionally mounts a
 read-only toolchain at `/opt/go`.
 
+The wrapper enforces the per-job mount matrix at its own level: a mount row
+is bound only when the job's resolved access reaches the row's `min_access`
+(a read-only job therefore never sees a `rw` mount, and an `ops` mount only
+an `ops` job), and write/ops workers block on the supervisor's release token
+before any namespace is built - the supervisor sends one byte on fd 3 only
+after its pre-release checks pass, and EOF there exits 125 without ever
+starting agy.
+
 A launcher holds an exclusive instance lock before workspace preflight,
 staging or probing. A competing launcher is refused without touching the live
-stage, and a populated delegated job cgroup is refused before staging. These
-are the W0-6b-2/b-3 cold-start gates.
+stage, and a delegated job cgroup that still reports processes - in
+`cgroup.procs`, or in `cgroup.events`' `populated` field where that field
+exists - is refused before staging. These are the W0-6b-2/b-3 cold-start
+gates.
 
 `w1-generation.sh` performs the same-instance generation transaction. Run it
 as root after all jobs have completion sentinels:

@@ -52,7 +52,7 @@ func startTestServer(t *testing.T) (*Server, string, string, *http.Client, conte
 	control := filepath.Join(dir, "ctl.sock")
 	jobs := filepath.Join(dir, "jobs")
 	secret := []byte(strings.Repeat("k", 32))
-	s, err := NewServer(Config{InstanceID: "instance-a", LedgerDir: filepath.Join(dir, "ledger"), Secret: secret, ControlSocket: control, JobSocketDir: jobs, HistoryDir: filepath.Join(dir, "history"), OpsIssuedMarker: filepath.Join(dir, "ops-issued"), AccessCeiling: "ops", DomainEmpty: func() (bool, error) { return true, nil }, JobDomainEmpty: func(string) (bool, error) { return true, nil }})
+	s, err := NewServer(Config{InstanceID: "instance-a", LedgerDir: filepath.Join(dir, "ledger"), Secret: secret, ControlSocket: control, JobSocketDir: jobs, HistoryDir: filepath.Join(dir, "history"), OpsIssuedMarker: filepath.Join(dir, "ops-issued"), AccessCeiling: "ops", SystemdUnits: []string{"unit-a.service"}, DomainEmpty: func() (bool, error) { return true, nil }, JobDomainEmpty: func(string) (bool, error) { return true, nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +185,7 @@ func TestSocketIssueAcceptsEmptyJobIDEcho(t *testing.T) {
 	var issued struct {
 		Ticket string `json:"ticket"`
 	}
-	if code, err := postJSON(t, worker, opened.Socket, "/issue", map[string]any{"ttl_seconds": 60}, &issued); err != nil || code != 200 || issued.Ticket == "" {
+	if code, err := postJSON(t, worker, opened.Socket, "/issue", map[string]any{"kind": "start", "unit": "unit-a.service", "ttl_seconds": 60}, &issued); err != nil || code != 200 || issued.Ticket == "" {
 		t.Fatalf("issue without echo = %d, ticket %q (%v)", code, issued.Ticket, err)
 	}
 	if code, err := postJSON(t, worker, opened.Socket, "/issue", map[string]any{"job_id": "job-OTHER", "ttl_seconds": 60}, nil); err != nil || code == 200 {

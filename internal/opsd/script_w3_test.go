@@ -46,6 +46,12 @@ func validScriptSpec(path string) ScriptSpec {
 
 func TestScriptRegistrationRecordsIdentityAndRejectsPathTraversal(t *testing.T) {
 	root := t.TempDir()
+	// The shared host tree carries default ACLs that land group-write on
+	// freshly created directories; the registry's policy check reads the
+	// permission bits, so pin the root to owner-only here too.
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(root, "deploy")
 	writeExecutable(t, path, "#!/bin/sh\nexit 0\n")
 	registry, err := NewScriptRegistry(root, nil)
@@ -77,6 +83,12 @@ func TestScriptRegistrationRecordsIdentityAndRejectsPathTraversal(t *testing.T) 
 
 func TestScriptChangeRequiresExplicitReregistration(t *testing.T) {
 	root := t.TempDir()
+	// The shared host tree carries default ACLs that land group-write on
+	// freshly created directories; the registry's policy check reads the
+	// permission bits, so pin the root to owner-only here too.
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(root, "deploy")
 	writeExecutable(t, path, "#!/bin/sh\nexit 0\n")
 	registry, err := NewScriptRegistry(root, nil)
@@ -119,6 +131,12 @@ func TestScriptPolicyRequiresFixedDomainAndEmptyFiveCapabilitySets(t *testing.T)
 
 func TestScriptGatewayUsesRegisteredFixedArgvAndAuditsExit(t *testing.T) {
 	root := t.TempDir()
+	// The shared host tree carries default ACLs that land group-write on
+	// freshly created directories; the registry's policy check reads the
+	// permission bits, so pin the root to owner-only here too.
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(root, "deploy")
 	writeExecutable(t, path, "#!/bin/sh\nexit 0\n")
 	runner := &fakeScriptRunner{result: ScriptExecution{ExitCode: 17, Evidence: "failed"}}

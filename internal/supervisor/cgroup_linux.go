@@ -45,7 +45,10 @@ func jobCgroupPath(jobID string) string {
 
 // cgroupForJob creates and opens the delegated job group for one job id: the
 // directory the clone3 spawn binds the worker into (CLONE_INTO_CGROUP takes
-// an open fd on the cgroup directory). It returns the open directory, the
+// an open fd on the cgroup directory). Before creating it, leftover empty
+// groups from earlier jobs are swept (best effort): the post-run sweep races
+// the asynchronous PID-namespace teardown and may have left an emptied group
+// behind, and nothing else would ever remove it. It returns the open directory, the
 // group's absolute path (the holder registry's CgroupPath and the post-run
 // cleanup target), or an error - and a caller that gets one refuses the job
 // (ExitSpawnFail) rather than spawning outside the group.
@@ -60,7 +63,11 @@ var cgroupForJob = func(jobID string) (*os.File, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	jobCG := filepath.Join(cgDir, "jobs", "job-"+jobID)
+	jobsDir := filepath.Join(cgDir, "jobs")
+	for _, dir := range staleJobGroups(jobsDir) {
+		sweepJobCgroup(dir)
+	}
+	jobCG := filepath.Join(jobsDir, "job-"+jobID)
 	if err := os.MkdirAll(jobCG, 0o700); err != nil {
 		return nil, "", err
 	}
@@ -69,6 +76,22 @@ var cgroupForJob = func(jobID string) (*os.File, string, error) {
 		return nil, "", err
 	}
 	return f, jobCG, nil
+}
+
+// staleJobGroups lists the leftover job group directories under the
+// delegated jobs subtree (empty when the subtree cannot be read).
+func staleJobGroups(jobsDir string) []string {
+	entries, err := os.ReadDir(jobsDir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, entry := range entries {
+		if entry.IsDir() && strings.HasPrefix(entry.Name(), "job-") {
+			out = append(out, filepath.Join(jobsDir, entry.Name()))
+		}
+	}
+	return out
 }
 
 // sweepJobCgroup removes the job's delegated group once it holds no

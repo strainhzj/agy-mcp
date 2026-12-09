@@ -704,11 +704,6 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 		rawWaitFailed = werr != nil
 		rawSignalTerm = werr == nil && code == 128+int(syscall.SIGTERM)
 		waitErr = werr
-		// The worker is reaped: drop its delegated group (best effort). A
-		// descendant that outlived the PID namespace kill keeps the group
-		// populated; the sweep leaves it for the admission sweep and only
-		// logs, never blocking the terminal sentinel.
-		sweepJobCgroup(jobCG)
 	} else {
 		waitErr = cmd.Wait()
 	}
@@ -733,6 +728,11 @@ func run(jobDir string, grace, drainWait time.Duration) error {
 	// manager treats the sentinel as the completion signal, so anything written
 	// after it could be missed by a poller that observes the sentinel first.
 	outcome.persist(jobDir, errW)
+	// The worker (and its whole PID namespace) is reaped and the teardown has
+	// had the drain wait to settle: drop the delegated group (best effort). A
+	// group that still reports processes stays for the next job's pre-create
+	// sweep and only costs a log line, never blocking the terminal sentinel.
+	sweepJobCgroup(jobCG)
 
 	// Classification and the terminal sentinel write live in
 	// writeTerminalSentinel; it decides between the external-stop shape (no

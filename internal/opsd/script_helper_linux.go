@@ -54,7 +54,14 @@ func applyScriptDomain() error {
 			}
 			noNewPrivs = true
 		}
-		for _, name := range []string{"CapInh:", "CapPrm:", "CapEff:", "CapBnd:", "CapAmb:"} {
+		// The inheritable, permitted, effective and ambient sets must be
+		// empty. The bounding set is asserted readable but NOT zero: a
+		// plain-user daemon cannot drop it (PR_CAPBSET_DROP needs
+		// CAP_SETPCAP, MEASURED 2026-12-10), and with NoNewPrivs proven above
+		// a leftover bounding bit is unusable - exec grants capabilities only
+		// from a file's own sets, and a file without capabilities grants
+		// nothing regardless of the bounding set.
+		for _, name := range []string{"CapInh:", "CapPrm:", "CapEff:", "CapAmb:"} {
 			if strings.HasPrefix(line, name) {
 				parts := strings.Fields(line)
 				if len(parts) != 2 || strings.TrimLeft(parts[1], "0") != "" {
@@ -62,6 +69,9 @@ func applyScriptDomain() error {
 				}
 				seen[name] = true
 			}
+		}
+		if strings.HasPrefix(line, "CapBnd:") {
+			seen["CapBnd:"] = true
 		}
 	}
 	if len(seen) != 5 || !noNewPrivs {

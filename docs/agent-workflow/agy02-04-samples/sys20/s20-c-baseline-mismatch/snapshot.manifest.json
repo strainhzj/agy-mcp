@@ -1,0 +1,30 @@
+{
+  "source": {
+    "agy_job_id": "1766000000123456789-a1b2c3d4e5f60718293a4b5c",
+    "agent_id": "conv-7f3a9c2e1d"
+  },
+  "worktree": "wt-ef41",
+  "baseline_head": "3fa0c1e29b7d54a618f0e5c2a7b9d8416f03c2ea",
+  "allowed_paths": [
+    "internal/example/",
+    "docs/notes/"
+  ],
+  "package_version": "1.0.0",
+  "files": [
+    {
+      "path": "internal/example/greeting.go",
+      "sha256": "c2395881801e52b574cd4ec4e86cd017e224440cc439c5ee38ae187613c607ef",
+      "size": 403
+    },
+    {
+      "path": "internal/example/greeting_test.go",
+      "sha256": "73b26894b13cec38e9bf4cf35330d600859457a5ee54776f4e1abfaa019074d9",
+      "size": 363
+    },
+    {
+      "path": "docs/notes/greeting-notes.md",
+      "sha256": "c703f214fb295ca5ce081b44ce5eea71f167d9ff76506990704de3b64fafd22c",
+      "size": 431
+    }
+  ]
+}

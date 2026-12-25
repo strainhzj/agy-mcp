@@ -1,0 +1,25 @@
+# systemd unit for the 8865 publish bridge (source: deploy/bridge.py).
+# Install as /etc/systemd/system/agy-pi-bridge.service, then:
+#   systemctl enable --now agy-pi-bridge
+# The bridge is the sole ingress to the protected instance (the agy-mcp-pi@
+# unit's IPAddressAllow admits inbound connections only from 127.0.0.8);
+# it binds 192.168.5.45:8865 and forwards to 127.0.0.8:8765. Source
+# filtering is enforced in bridge.py (ALLOWED_SRC), and every allowed
+# source still passes the MCP endpoint's own bearer authentication.
+
+[Unit]
+Description=agy-mcp pi-review publish bridge (8865 -> 127.0.0.8:8765)
+Wants=network-online.target
+After=network-online.target agy-mcp-pi@pi-review.service
+# 允许无限次重启，直到 eno1 地址就绪 bind 成功
+StartLimitIntervalSec=0
+
+[Service]
+# 等 IP 就绪（最多 120s），避免开机竞态
+ExecStartPre=/bin/sh -c 'i=0; while [ $i -lt 120 ]; do ip -4 addr show dev eno1 | grep -q "inet 192.168.5.45/" && exit 0; sleep 1; i=$((i+1)); done; echo "eno1 address not ready"; exit 1'
+ExecStart=/usr/bin/python3 /srv/workspaces/agy-mcp/run/pi-review/bridge.py
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

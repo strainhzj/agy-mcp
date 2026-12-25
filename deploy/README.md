@@ -14,6 +14,8 @@ instance with its own identity, state dir, token and endpoint, never a wider
 | `launch-pi.sh` | the controlled launcher: checks preconditions, generates the instance id and bearer token once, writes the deployment record (project, instance, snapshot fingerprint) into the state dir, stages the pinned binaries, assembles the outer (control plane) and inner (worker) bubblewrap namespaces, runs the cold-start worker check, then execs the server |
 | `pi.env.example` | the launcher's configuration, commented; copy, review every line, source it |
 | `agy-mcp-pi@.service` | systemd template unit hosting one instance per project: dedicated service account, resource limits, and the kernel-enforced egress allowlist |
+| `bridge.py` | the 8865 publish bridge source: a stdlib-only TCP forwarder that binds 192.168.5.45:8865, enforces the ALLOWED_SRC accept-time source allowlist (host 192.168.5.45, sandbox proxy 192.168.5.60, aw-panel 192.168.5.42), and forwards to the source-bound 127.0.0.8:8765 instance listener; every allowed source still passes the endpoint bearer auth |
+| `agy-pi-bridge.service` | systemd unit hosting the bridge: waits for the eno1 address, restarts on failure, and is the sole ingress path to the protected instance |
 
 ## What the launcher enforces
 

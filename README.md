@@ -32,6 +32,7 @@ Every job runs `agy --output-format stream-json`, and the supervisor decodes tha
 - `agy_run` / `agy_status` / `agy_cancel`: start an `agy` prompt, poll for completion, cancel if needed.
 - `agy_run_sync`: start a prompt and wait for it inline (bounded, with MCP progress notifications); returns the `job_id` to wait on or poll if it outlives the wait cap.
 - `agy_wait`: block until an already-started job finishes (bounded, with MCP progress notifications); one call replaces an `agy_status` poll loop.
+- `agy_lookup_by_key`: find this caller's own job again by the `idempotency_key` it was created with, purely read-only; the recovery path for an `agy_run` response lost before its `job_id` was recorded.
 - `list_models`: enumerate available `agy` models, as the ids the `model` parameter accepts plus their display labels.
 - `list_agents`: enumerate available `agy` agents, as the names the `agent` parameter accepts. Unlike `list_models` there is no id/label split, because `agy` takes an agent name verbatim; an empty list just means no agents are configured. Pass `cwd` (the directory you give `agy_run`) to include that repository's project agents from `.agents/agents/`; agy lists them only for a workspace directory, so without `cwd` they are absent. On agy 1.3.4 and later a name that is not in the list fails the run before any model call, as `failed` with `failure_reason: agy_error` and an error that lists the available agents (MEASURED against agy 1.4.6); an older agy runs its default agent instead (agy changelog 1.3.4), so check the name with `list_agents` first.
 - `agy_usage`: report the remaining `agy` quota per quota group (for example the Gemini pool) with a level of `ok`, `low`, `critical` or `exhausted`. It spends no model quota. See [Quota](#quota).
@@ -40,6 +41,8 @@ Every job runs `agy --output-format stream-json`, and the supervisor decodes tha
 `agy_run` and `agy_run_sync` also take optional per-run controls: pick the `model`, reasoning `effort` (`low`/`medium`/`high`/`xhigh`), execution `mode` (`accept-edits`; `plan` is refused, see the constraints below), a named `agent`, `sandbox` terminal restrictions, and a `json_schema` to constrain the result to structured output. Those run-shaping values are forwarded to `agy`; `idempotency_key` is handled only by agy-mcp and is never forwarded.
 
 For retry-safe job creation, supply `idempotency_key` when a transport failure could leave it ambiguous whether the run started. Reusing the same key with the same normalized request returns the existing job instead of starting another; using the key for a different request is rejected. The binding lasts while that job remains in the job store (24 hours by default), so this is transport-retry protection rather than a permanent business-level deduplication key.
+
+When the response carrying the `job_id` is lost before it was recorded, `agy_lookup_by_key` recovers the run without re-sending the prompt: it takes the exact non-empty `idempotency_key` the run was created with and answers, purely read-only, either `{ found: false }` or the job's `job_id`, current `state`, and the outcome fields `agy_status` would report for it (`result`, `partial`, `failure_reason`, `model`, `conversation_id`, `decision`, `created_at`, `finished_at`). It never creates a job, never changes one, never marks a result collected, and repeated calls answer identically. Scoping is strict: only jobs created by the calling identity are searched, so another caller's key answers `found: false` indistinguishably from an unknown one (a `read_all` caller does not cross the line either), and no detail about other callers' jobs is ever returned. Keys are compared verbatim with no length or character rules beyond non-empty, exactly as `agy_run` applies them; the lookup must accept every key a run accepted.
 
 For `json_schema` runs, agy-mcp returns AGY's terminal `structured_output` and fails closed when a successful terminal event lacks that field. It deliberately does not run a second local JSON Schema validator; schema conformance remains AGY's responsibility, while agy-mcp's responsibility is preserving and selecting the correct structured-result channel.
 
@@ -56,7 +59,7 @@ Session continuation rides `agy`'s own durable conversation store (`--conversati
 `cwd` and under every directory passed in `dirs`, without prompting. For a review that must
 not touch the repo, say so explicitly in the prompt. The tools declare this on the wire: `agy_run` and
 `agy_run_sync` are annotated `destructiveHint: true` / `openWorldHint: true`, `agy_cancel` is
-`destructiveHint: true` / `idempotentHint: true`, and `agy_status`, `agy_wait`, `agy_usage`, `list_models`,
+`destructiveHint: true` / `idempotentHint: true`, and `agy_status`, `agy_wait`, `agy_lookup_by_key`, `agy_usage`, `list_models`,
 `list_agents` and `list_sessions` are `readOnlyHint: true`. Annotations are hints, so a client is free to
 ignore them; one that does gate confirmation on them may stop prompting for the read-only
 tools.
@@ -131,6 +134,7 @@ Or add to your MCP client config:
 - `agy_status(job_id)` -> `{ state, elapsed, result?, error?, failure_reason?, recovery?, retryable?, error_id?, conversation_id?, model?, decision?, partial?, num_turns?, usage?, step_type?, quota? }`
 - `agy_wait(job_id, wait?)` -> `{ job_id, state, elapsed, result?, error?, failure_reason?, recovery?, retryable?, error_id?, conversation_id?, model?, decision?, partial?, num_turns?, usage?, step_type?, quota?, note? }`
 - `agy_cancel(job_id)` -> `{ state }`
+- `agy_lookup_by_key(idempotency_key)` -> `{ found, job_id?, state?, partial?, failure_reason?, action_denied?, result?, model?, conversation_id?, decision?, created_at?, finished_at? }`
 - `agy_usage(max_age?)` -> `{ checked_at, groups }`, each group `{ name, description?, level, remaining_percent, window, reset_time?, buckets }`
 - `list_models()` -> `{ models, model_details }`
 - `list_agents(cwd?)` -> `{ agents }`

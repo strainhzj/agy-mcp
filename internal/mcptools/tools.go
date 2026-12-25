@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/tphakala/agy-mcp/v2/internal/jobstore"
 	"github.com/tphakala/agy-mcp/v2/internal/manager"
 	"github.com/tphakala/agy-mcp/v2/internal/policy"
 )
@@ -111,6 +112,7 @@ const (
 	toolAgyCancel    = "agy_cancel"
 	toolAgyRunSync   = ToolAgyRunSync
 	toolAgyWait      = "agy_wait"
+	toolAgyLookup    = "agy_lookup_by_key"
 	toolListModels   = "list_models"
 	toolListAgents   = "list_agents"
 	toolListSessions = "list_sessions"
@@ -332,6 +334,27 @@ const signInAdvice = "agy reported that it is not signed in on the host running 
 	"as the user agy-mcp runs as, and complete the sign-in. " +
 	"If the server sets AGY_ADC_AUTH, check its Application Default Credentials instead, or unset the variable."
 
+// toDecisionOutput mirrors jobstore.DecisionRecord on the agy_status /
+// agy_run_sync / agy_wait / agy_lookup_by_key wire: how model-decision routing
+// chose the run's model, and why a run fell back. Shared by every
+// status-family output so they cannot drift.
+func toDecisionOutput(d *jobstore.DecisionRecord) *decisionOutput {
+	if d == nil {
+		return nil
+	}
+	return &decisionOutput{
+		Mode:             d.Mode,
+		DecisionID:       d.DecisionID,
+		PolicyID:         d.PolicyID,
+		PolicyHash:       d.PolicyHash,
+		PolicyLabel:      d.PolicyLabel,
+		Model:            d.Model,
+		Channel:          d.Channel,
+		RecommendedModel: d.Recommended,
+		Degraded:         d.Degraded,
+	}
+}
+
 // toStatusOutput converts a manager status into its wire shape, shared by
 // agy_status, agy_run_sync and agy_wait so they cannot drift.
 func toStatusOutput(st manager.Status) statusOutput {
@@ -350,17 +373,7 @@ func toStatusOutput(st manager.Status) statusOutput {
 		StepType:       st.StepType,
 	}
 	if d := st.Decision; d != nil {
-		out.Decision = &decisionOutput{
-			Mode:             d.Mode,
-			DecisionID:       d.DecisionID,
-			PolicyID:         d.PolicyID,
-			PolicyHash:       d.PolicyHash,
-			PolicyLabel:      d.PolicyLabel,
-			Model:            d.Model,
-			Channel:          d.Channel,
-			RecommendedModel: d.Recommended,
-			Degraded:         d.Degraded,
-		}
+		out.Decision = toDecisionOutput(d)
 	}
 	if u := st.Usage; u != nil {
 		out.Usage = &usageOutput{
@@ -516,7 +529,7 @@ Choosing a tool:
 - agy_run_sync starts a run and waits inline (bounded by the wait argument). Use it when you need the answer before your next step and the task is bounded enough to finish within that wait.
 - agy_run returns a job_id in under a couple of seconds (it waits briefly for agy to name the conversation); block on it with agy_wait or poll it with agy_status. Use these for long runs, for open-ended work that routinely outlives an inline wait (web research, a large review), or to fan several tasks out in parallel.
 - Outliving the inline wait is not a failure: the job keeps running under its own supervisor and the returned job_id still resolves to its outcome. Wait on it or poll it; do not re-send the prompt.
-- When a transport failure could make it ambiguous whether a run started, supply idempotency_key and reuse that same key on the retry. The same normalized request returns the existing job; a different request with that key is refused.
+- When a transport failure could make it ambiguous whether a run started, supply idempotency_key and reuse it on the retry; if the response was lost before the job_id came back, agy_lookup_by_key recovers the job read-only by that key. A different request with that key is refused.
 - agy_usage reports quota left; pass priority optional on skippable runs, and report a refusal instead of retrying.
 - list_models enumerates models and list_agents enumerates agents; call them only if you want to override the default model or pick a specific agent. list_sessions lists known conversations.
 
@@ -574,13 +587,13 @@ func protectedServerInstructions(pol policy.Policy) string {
 		}
 		b.WriteString(`- Every run executes with agy's sandbox enabled. Treat a read-only result as analysis to read; a writable run may change only the access it was admitted for.
 - agy_run starts a run and returns a job_id; agy_wait blocks for it and agy_status takes one non-blocking look. If a call outlives its wait, the job keeps running under the returned job_id: wait or poll, never re-send the prompt.
-- When a transport failure could make it ambiguous whether a run started, supply idempotency_key and reuse that same key on the retry. A replay is honored only against the same project snapshot version: after the workspace is redeployed, old keys are refused and the request must go out as a new run.
+- When a transport failure could make it ambiguous whether a run started, supply idempotency_key and reuse it on the retry; if the response was lost before the job_id came back, agy_lookup_by_key recovers it read-only by that key, answering only about your own jobs. A replay is honored only against the same project snapshot version: after the workspace is redeployed, old keys are refused and the request must go out as a new run.
 `)
 	} else {
 		b.WriteString(`- json_schema is refused; describe the expected output shape in the prompt instead. The mode parameter is refused the same way: whether agy runs with a --mode flag is this server's decision alone.
 - Every run executes with agy's sandbox enabled, and the workspace itself is read-only: treat a result as analysis to read, never as file changes already made.
 - agy_run starts a run and returns a job_id; agy_wait blocks for it and agy_status takes one non-blocking look. If a call outlives its wait, the job keeps running under the returned job_id: wait or poll, never re-send the prompt.
-- When a transport failure could make it ambiguous whether a run started, supply idempotency_key and reuse that same key on the retry. A replay is honored only against the same project snapshot version: after the workspace is redeployed, old keys are refused and the request must go out as a new run.
+- When a transport failure could make it ambiguous whether a run started, supply idempotency_key and reuse it on the retry; if the response was lost before the job_id came back, agy_lookup_by_key recovers it read-only by that key, answering only about your own jobs. A replay is honored only against the same project snapshot version: after the workspace is redeployed, old keys are refused and the request must go out as a new run.
 `)
 	}
 	if len(pol.AllowedModels) > 0 {
@@ -790,6 +803,7 @@ func NewServer(mgr *manager.Manager) *mcp.Server {
 
 	registerRunSync(s, mgr)
 	registerWait(s, mgr)
+	registerLookup(s, mgr)
 	registerUsage(s, mgr)
 
 	mcp.AddTool(s, &mcp.Tool{

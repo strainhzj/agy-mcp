@@ -200,6 +200,28 @@ func (m *Manager) presentConversationID(jobID string, done bool, nativeID string
 	}
 }
 
+// presentConversationIDReadOnly is presentConversationID without any of its
+// writes: it never mints a handle, never concludes a continuation and never
+// binds a job to one. SessionsAllowed keeps the native id; managed-only
+// returns an already-minted handle when one exists and withholds the id
+// otherwise, so a pure read cannot create session records and a conversation
+// whose handle was never issued stays withheld exactly as an un-minted run
+// would report it; a disabled gate strips it. It is the conversation spelling
+// agy_lookup_by_key reports.
+func (m *Manager) presentConversationIDReadOnly(nativeID string) string {
+	p := m.cfg.Policy
+	switch {
+	case p.SessionsAllowed():
+		return nativeID
+	case p.SessionPolicy == policy.SessionPolicyManagedOnly:
+		// jobID is used only by the mint path, which allowMint=false never
+		// takes, so the empty id here never reaches a record.
+		return m.handleForNative(nativeID, "", false)
+	default:
+		return ""
+	}
+}
+
 // newSessionHandle returns a fresh handle string ("ah" plus 32 hex chars).
 func newSessionHandle() (string, error) {
 	b := make([]byte, sessionHandleEntropy)

@@ -32,6 +32,7 @@ var wantAnnotations = map[string]mcp.ToolAnnotations{
 	toolAgyCancel:    {DestructiveHint: new(true), IdempotentHint: true, OpenWorldHint: new(false)},
 	toolAgyStatus:    {ReadOnlyHint: true, OpenWorldHint: new(false)},
 	toolAgyWait:      {ReadOnlyHint: true, OpenWorldHint: new(false)},
+	toolAgyLookup:    {ReadOnlyHint: true, OpenWorldHint: new(false)},
 	toolListSessions: {ReadOnlyHint: true, OpenWorldHint: new(false)},
 	toolListModels:   {ReadOnlyHint: true, OpenWorldHint: new(true)},
 	toolListAgents:   {ReadOnlyHint: true, OpenWorldHint: new(true)},
@@ -113,6 +114,9 @@ var wantSiblings = map[string][]string{
 	// status check, and the first attempt to satisfy that invented a claim about
 	// polling cost that the code did not support.
 	toolAgyStatus: {toolAgyWait},
+	// agy_lookup_by_key routes to the run whose key it takes and the status
+	// read that carries the full outcome a hit only summarizes.
+	toolAgyLookup: {toolAgyRun, toolAgyStatus},
 	// agy_cancel routes to agy_status as well as agy_run: a cancelled job can
 	// still carry a complete answer (agy prints its result and can hang on the
 	// way out), so an agent that re-sends the prompt without collecting it first
